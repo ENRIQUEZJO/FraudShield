@@ -64,3 +64,13 @@ class ApiKeyCreate(BaseModel):
 class ApiKeyCambiarLimite(BaseModel):
     """Para ajustar el límite de peticiones/segundo de una API key ya existente."""
     limite_rps: int
+
+
+class EmpresaConfigRequest(BaseModel):
+    requiere_biometria: bool
+
+
+class ClienteVincularRequest(BaseModel):
+    cliente_id: int
+    usuario_id: Optional[int] = None
+    empresa_id: int

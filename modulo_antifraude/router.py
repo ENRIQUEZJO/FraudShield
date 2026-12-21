@@ -10,8 +10,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
-
+from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 from modulo_antifraude.core.pipeline import FraudPipeline
 from shared.db import obtener_conexion, DB_DISPONIBLE
 from shared.rate_limiting import limiter, limite_dinamico
@@ -41,19 +40,65 @@ _MAX_HISTORIAL = 200  # tope de cuántas evaluaciones se guardan en memoria, par
 
 
 class TransferenciaRequest(BaseModel):
-    """Datos que el frontend envía para evaluar una transacción."""
-    cliente_id: int
-    monto: float
-    cuenta_destino: str
+    """Datos validados para evaluar una transferencia."""
+
+    model_config = ConfigDict(
+        allow_inf_nan=False,
+        str_strip_whitespace=True
+    )
+
+    cliente_id: int = Field(gt=0)
+
+    monto: float = Field(
+        gt=0,
+        le=9_999_999_999.99
+    )
+
+    cuenta_destino: str = Field(
+        min_length=3,
+        max_length=50
+    )
+
     llamada_activa: bool
-    tiempo_desde_deposito_minutos: float
+
+    tiempo_desde_deposito_minutos: float = Field(
+        ge=0,
+        le=9999.99
+    )
+
     datos_copiados: bool = False
-    # Ubicación del navegador en el momento de la transacción. Opcional
-    # a propósito: el usuario puede negar el permiso de geolocalización,
-    # y eso NUNCA debe bloquear la transacción — solo queda sin ubicación
-    # registrada en el historial.
-    latitud: Optional[float] = None
-    longitud: Optional[float] = None
+
+    latitud: Optional[float] = Field(
+        default=None,
+        ge=-90,
+        le=90
+    )
+
+    longitud: Optional[float] = Field(
+        default=None,
+        ge=-180,
+        le=180
+    )
+
+    @field_validator("cuenta_destino")
+    @classmethod
+    def validar_cuenta(cls, valor):
+        if not valor or not valor.strip():
+            raise ValueError("La cuenta destino es obligatoria")
+
+        if any(ord(c) < 32 for c in valor):
+            raise ValueError("La cuenta destino contiene caracteres inválidos")
+
+        return valor
+
+    @model_validator(mode="after")
+    def validar_ubicacion(self):
+        if (self.latitud is None) != (self.longitud is None):
+            raise ValueError(
+                "Debes enviar latitud y longitud juntas"
+            )
+
+        return self
 
 
 def _url_mapa(lat, lon):
@@ -97,12 +142,65 @@ def _guardar_en_db(data: TransferenciaRequest, respuesta: dict) -> bool:
         return False
 
 
+def validar_cliente_para_evaluacion(cliente_id: int, autenticacion: dict):
+    """
+    Comprueba que el cliente exista y que quien llama tenga acceso
+    a su empresa. Si la empresa exige biometría, obliga a usar
+    el endpoint integrado del orquestador.
+    """
+    if not DB_DISPONIBLE:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible")
+
+    with obtener_conexion() as (conn, cursor):
+        cursor.execute(
+            """
+            SELECT C.EmpresaId, E.RequiereBiometria
+            FROM Clientes C
+            LEFT JOIN Empresas E ON E.EmpresaId = C.EmpresaId
+            WHERE C.ClienteId = ?
+            """,
+            (cliente_id,),
+        )
+        fila = cursor.fetchone()
+
+        if not fila:
+            raise HTTPException(status_code=404, detail="Cliente no encontrado")
+
+        empresa_id = fila[0]
+        requiere_biometria = bool(fila[1]) if fila[1] is not None else False
+
+        if requiere_biometria:
+            raise HTTPException(
+                status_code=403,
+                detail="Esta empresa exige biometría. Utiliza el endpoint /api/v1/transferencia/procesar."
+            )
+
+        if autenticacion.get("tipo") == "api_key":
+            if empresa_id is None or autenticacion.get("empresa_id") != empresa_id:
+                raise HTTPException(status_code=403, detail="La API key no pertenece a esta empresa")
+
+        elif autenticacion.get("tipo") == "usuario":
+            if autenticacion.get("rol") != "admin" and empresa_id is not None:
+                cursor.execute(
+                    "SELECT EmpresaId FROM Usuarios WHERE Id = ?",
+                    (autenticacion.get("user_id"),),
+                )
+                usuario_db = cursor.fetchone()
+
+                if not usuario_db or usuario_db[0] != empresa_id:
+                    raise HTTPException(status_code=403, detail="No tienes acceso a esta empresa")
+
+        else:
+            raise HTTPException(status_code=401, detail="Autenticación no válida")
+
+
 @router.post("/evaluar")
 @limiter.limit(limite_dinamico)  # cada institución (API key) tiene su propia cuota de peticiones/segundo — ver shared/rate_limiting.py
 def evaluar_transferencia(request: Request, data: TransferenciaRequest, cliente=Depends(obtener_usuario_o_api_key)):
     """Evalúa el riesgo de fraude de una transacción y guarda el
     resultado. Acepta autenticación por JWT (usuario de la app) o por
     API key (sistema externo de un banco/institución integrada)."""
+    validar_cliente_para_evaluacion(data.cliente_id, cliente)
     try:
         # el pipeline de scoring no necesita lat/lon — se excluyen del dict
         # que se le pasa (esas dos claves solo interesan para el historial)

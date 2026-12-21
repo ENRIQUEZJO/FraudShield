@@ -14,9 +14,16 @@ usuarios/instituciones usando el sistema al mismo tiempo.
 import numpy as np    # para convertir los embeddings faciales (bytes <-> números) al leer/guardar en la base de datos
 import base64          # las fotos llegan del frontend codificadas en base64 dentro de un string
 import cv2             # para decodificar los bytes de la imagen a una matriz de píxeles que DeepFace pueda leer
+import hashlib
+from fastapi import APIRouter, Depends, Request, HTTPException
+from fastapi.responses import Response
 
-from fastapi import APIRouter, Depends, Request
-
+from modulo_biometria.models.schemas import (
+    FrameData, RegistroUsuario, LoginRequest, AccionarRequest,
+    EmpresaCreate, CambiarEmpresaRequest, ApiKeyCreate,
+    ApiKeyCambiarLimite, EmpresaConfigRequest,
+    ClienteVincularRequest,
+)
 from modulo_biometria.services.face_engine import (
     get_encoding,               # convierte una foto en un embedding facial
     calcular_similitud,         # compara dos embeddings y devuelve qué tan parecidos son
@@ -24,13 +31,14 @@ from modulo_biometria.services.face_engine import (
     UMBRAL_SIMILITUD,           # a partir de qué similitud se considera "la misma persona"
 )
 from modulo_biometria.services.security import hashear_password, verificar_password, generar_api_key, hashear_api_key
-from modulo_biometria.auth import crear_token, obtener_usuario_actual, requerir_admin
+from modulo_biometria.auth import crear_token, obtener_usuario_actual, requerir_admin, verificar_token
 from modulo_biometria.models.schemas import (
     FrameData, RegistroUsuario, LoginRequest, AccionarRequest,
     EmpresaCreate, CambiarEmpresaRequest, ApiKeyCreate, ApiKeyCambiarLimite,
 )
 from shared.db import obtener_conexion, DB_DISPONIBLE
 from shared.rate_limiting import limiter, limite_dinamico
+from shared import evidencia, intentos_fallidos
 
 router = APIRouter(tags=["biometria"])
 
@@ -39,26 +47,133 @@ router = APIRouter(tags=["biometria"])
 # el frontend para guiar al usuario paso a paso.
 GESTOS_REQUERIDOS = ["centro", "izquierda", "derecha", "arriba"]
 
+# ==========================================
+# PROTECCIÓN CONTRA FUERZA BRUTA
+# ==========================================
+
+MAX_INTENTOS_LOGIN = 5
+VENTANA_LOGIN_MINUTOS = 15
+
+
+def _hash_login(valor: str) -> str:
+    """Genera un hash para identificar un correo o IP sin guardarlos."""
+    return hashlib.sha256(
+        valor.strip().lower().encode("utf-8")
+    ).hexdigest()
+
+
+def _login_bloqueado(email_hash: str) -> bool:
+    """Comprueba si el correo acumula demasiados intentos recientes."""
+
+    with obtener_conexion() as (conn, cursor):
+        cursor.execute(
+            """
+            SELECT COUNT(*)
+            FROM LoginIntentos
+            WHERE EmailHash = ?
+              AND Fecha >= DATEADD(
+                  MINUTE,
+                  -?,
+                  SYSUTCDATETIME()
+              )
+            """,
+            (email_hash, VENTANA_LOGIN_MINUTOS),
+        )
+
+        cantidad = cursor.fetchone()[0]
+
+    return cantidad >= MAX_INTENTOS_LOGIN
+
+
+def _registrar_intento_login(email_hash: str, ip_hash: str):
+    """Registra un intento fallido de autenticación."""
+
+    with obtener_conexion() as (conn, cursor):
+        cursor.execute(
+            """
+            INSERT INTO LoginIntentos (EmailHash, IpHash)
+            VALUES (?, ?)
+            """,
+            (email_hash, ip_hash),
+        )
+        conn.commit()
+
+
+def _limpiar_intentos_login(email_hash: str):
+    """Limpia los intentos del correo cuando el acceso es correcto."""
+
+    with obtener_conexion() as (conn, cursor):
+        cursor.execute(
+            "DELETE FROM LoginIntentos WHERE EmailHash = ?",
+            (email_hash,),
+        )
+        conn.commit()
 
 # ==========================================
 # UTILIDADES
 # ==========================================
 
 def decode_image(base64_str):
-    """Convierte una foto en formato base64 (como la envía el navegador)
-    en una imagen que OpenCV/DeepFace puedan procesar."""
+    """
+    Decodifica una imagen de forma controlada.
+    Acepta JPEG, PNG y WEBP, limita el tamaño y comprueba
+    las dimensiones antes de enviarla al motor biométrico.
+    """
     try:
-        # El navegador manda algo como "data:image/jpeg;base64,/9j/4AAQ...".
-        # Solo nos interesa la parte después de la coma.
-        if "," in base64_str:
-            base64_str = base64_str.split(",")[1]
-        img_bytes = base64.b64decode(base64_str)             # texto base64 -> bytes crudos de la imagen
-        np_arr = np.frombuffer(img_bytes, np.uint8)           # bytes -> arreglo de números
-        frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)        # arreglo de números -> imagen (matriz de píxeles a color)
+        if not isinstance(base64_str, str) or not base64_str:
+            return None
+
+        base64_str = base64_str.strip()
+
+        # Compatibilidad con imágenes enviadas como data URI.
+        if base64_str.startswith("data:"):
+            if "," not in base64_str:
+                return None
+
+            metadata, base64_str = base64_str.split(",", 1)
+            metadata = metadata.lower()
+
+            formatos_permitidos = (
+                "data:image/jpeg;base64",
+                "data:image/png;base64",
+                "data:image/webp;base64",
+            )
+
+            if metadata not in formatos_permitidos:
+                return None
+
+        # Evita procesar cadenas enormes antes de decodificarlas.
+        if len(base64_str) > 8_500_000:
+            return None
+
+        img_bytes = base64.b64decode(base64_str, validate=True)
+
+        # Límite de 6 MB por imagen.
+        if not img_bytes or len(img_bytes) > 6 * 1024 * 1024:
+            return None
+
+        np_arr = np.frombuffer(img_bytes, dtype=np.uint8)
+        frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+
+        if frame is None:
+            return None
+
+        alto, ancho = frame.shape[:2]
+
+        # Evita imágenes diminutas, enormes o con demasiados píxeles.
+        if ancho < 160 or alto < 160:
+            return None
+
+        if ancho > 2560 or alto > 2560:
+            return None
+
+        if ancho * alto > 4_000_000:
+            return None
+
         return frame
-    except Exception as e:
-        print(f"Error imagen: {e}")
-        return None  # imagen corrupta o mal formada — quien llama debe manejar este caso
+
+    except (ValueError, TypeError, base64.binascii.Error):
+        return None
 
 
 def calcular_score(similitud: float, es_real: bool, confianza_antispoof: float) -> int:
@@ -74,13 +189,20 @@ def calcular_score(similitud: float, es_real: bool, confianza_antispoof: float) 
     return min(100, puntos)  # nunca superar 100
 
 
-def decidir_resultado(score: int) -> str:
-    """Traduce el puntaje numérico a una categoría legible."""
-    if score >= 80:
-        return "APROBADO"
-    if score >= 50:
-        return "REVISION_MANUAL"
-    return "FRAUDE"
+def decidir_resultado(similitud: float, es_real: bool) -> str:
+    """Decisión final de la verificación facial. Solo hay DOS resultados:
+
+    - "APROBADO": es una persona real Y su rostro coincide con el registrado
+      (similitud >= UMBRAL_SIMILITUD).
+    - "FRAUDE":   en cualquier otro caso (parece una foto, pantalla o
+      máscara, o no es la misma persona).
+
+    Antes el resultado salía de un puntaje de 0 a 100 con tres categorías, y
+    se podía aprobar con una similitud bastante menor al umbral, o dejar en
+    revisión manual a un impostor. Con esta regla, cada resultado se puede
+    explicar y probar sin mirar ningún puntaje. El puntaje (calcular_score)
+    se sigue calculando, pero solo como dato informativo."""
+    return "APROBADO" if (es_real and similitud >= UMBRAL_SIMILITUD) else "FRAUDE"
 
 
 def mejor_similitud_contra_perfil(user_id: int, encoding_en_vivo) -> tuple[float, int]:
@@ -135,14 +257,21 @@ async def register(request: Request, user: RegistroUsuario):
     # Primero se valida la FORMA de los datos (que vengan los 4 gestos)
     # antes de siquiera tocar la base de datos — así un error de "faltan
     # datos" no depende de si SQL Server está disponible o no.
-    gestos_recibidos = {f.gesto for f in user.fotos}
-    faltantes = set(GESTOS_REQUERIDOS) - gestos_recibidos
-    if faltantes:
-        return {"status": "error", "message": f"Faltan gestos por capturar: {', '.join(faltantes)}"}
-
-    if not DB_DISPONIBLE:
-        return {"status": "error", "message": "Sin conexión DB"}
-
+    gestos_recibidos = [f.gesto for f in user.fotos]
+    
+    # Deben recibirse exactamente cuatro fotos.
+    if len(user.fotos) != len(GESTOS_REQUERIDOS):
+        return {
+        "status": "error",
+        "message": "Debes enviar exactamente cuatro imágenes biométricas"
+    }
+    
+    # No se permiten gestos repetidos ni gestos desconocidos.
+    if set(gestos_recibidos) != set(GESTOS_REQUERIDOS):
+        return {
+        "status": "error",
+        "message": "Debes enviar centro, izquierda, derecha y arriba, sin repetir"
+    }
     # Se validan TODOS los ángulos antes de insertar nada — si uno solo
     # falla (no se detectó rostro en esa foto), se rechaza el registro
     # completo en vez de guardar un perfil facial a medias. Esto se hace
@@ -161,6 +290,19 @@ async def register(request: Request, user: RegistroUsuario):
 
         encodings_por_gesto[foto.gesto] = encoding
 
+    # Solo un ADMIN con sesión iniciada puede asignar una empresa al crear la
+    # cuenta (así lo hace el panel de administración, enviando su token). Este
+    # endpoint es público: si cualquiera pudiera mandar un empresa_id, podría
+    # asignarse a la empresa que quisiera. Para un registro anónimo, el
+    # empresa_id que llegue se ignora (la cuenta queda sin empresa).
+    empresa_id = None
+    if user.empresa_id is not None:
+        autorizacion = request.headers.get("Authorization", "")
+        if autorizacion.lower().startswith("bearer "):
+            datos_token = verificar_token(autorizacion[7:].strip())
+            if datos_token and datos_token.get("rol") == "admin":
+                empresa_id = user.empresa_id
+
     password_hash = hashear_password(user.password)  # nunca se guarda la contraseña en texto plano
 
     try:
@@ -174,7 +316,7 @@ async def register(request: Request, user: RegistroUsuario):
                 OUTPUT INSERTED.Id
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (user.nombre, user.email, password_hash, user.documento, user.empresa_id),
+                (user.nombre, user.email, password_hash, user.documento, empresa_id),
             )
             usuario_id = cursor.fetchone()[0]
 
@@ -204,40 +346,85 @@ async def register(request: Request, user: RegistroUsuario):
 # ==========================================
 
 @router.post("/login")
-@limiter.limit("10/minute")  # protección contra fuerza bruta: probar contraseñas repetidamente
+@limiter.limit("10/minute")
 async def login(request: Request, data: LoginRequest):
+
     if not DB_DISPONIBLE:
-        return {"status": "error", "message": "Sin conexión DB"}
+        return {
+            "status": "error",
+            "message": "Servicio temporalmente no disponible"
+        }
+
+    email = data.email.strip().lower()
+
+    email_hash = _hash_login(email)
+
+    ip = (
+        request.client.host
+        if request.client
+        else "unknown"
+    )
+
+    ip_hash = _hash_login(ip)
+
     try:
+
+        # Comprobar bloqueo por correo.
+        if _login_bloqueado(email_hash):
+            return {
+                "status": "error",
+                "message": "Credenciales inválidas"
+            }
+
         with obtener_conexion() as (conn, cursor):
+
             cursor.execute(
-                "SELECT Id, Nombre, Password, Rol FROM Usuarios WHERE Email = ?",
-                (data.email,),
+                """
+                SELECT Id, Nombre, Password, Rol
+                FROM Usuarios
+                WHERE Email = ?
+                """,
+                (email,),
             )
+
             user = cursor.fetchone()
 
-            if not user:
-                # Mensaje genérico a propósito: no se distingue entre "email
-                # no existe" y "contraseña incorrecta" en el mensaje de
-                # login en sí (ver el otro caso más abajo) — aunque aquí sí
-                # se podría afinar para que ambos casos usen el mismo texto
-                # ("Credenciales inválidas") y así no revelar si un email
-                # está registrado o no.
-                return {"status": "error", "message": "Usuario no encontrado"}
+        # Evitar revelar si el correo existe.
+        if not user:
+            _registrar_intento_login(email_hash, ip_hash)
 
-            user_id, nombre, password_hash, rol = user[0], user[1], user[2], user[3] or "user"
+            return {
+                "status": "error",
+                "message": "Credenciales inválidas"
+            }
 
-        # La verificación de contraseña (bcrypt) es lenta A PROPÓSITO
-        # (para dificultar fuerza bruta) — se hace FUERA del "with", ya
-        # con la conexión devuelta al pool, para no tener una conexión
-        # ocupada innecesariamente durante ese cálculo.
-        if not password_hash or not verificar_password(data.password, password_hash):
-            return {"status": "error", "message": "Credenciales inválidas"}
+        user_id, nombre, password_hash, rol = (
+            user[0],
+            user[1],
+            user[2],
+            user[3] or "user"
+        )
 
-        # Se genera el JWT con el user_id y el rol adentro — así, en
-        # cada petición futura, el backend sabe quién es sin tener que
-        # volver a consultar la base de datos solo para eso.
-        token = crear_token({"user_id": int(user_id), "rol": rol})
+        # Verificar contraseña.
+        if (
+            not password_hash
+            or not verificar_password(data.password, password_hash)
+        ):
+
+            _registrar_intento_login(email_hash, ip_hash)
+
+            return {
+                "status": "error",
+                "message": "Credenciales inválidas"
+            }
+
+        # Acceso correcto: limpiar los intentos del correo.
+        _limpiar_intentos_login(email_hash)
+
+        token = crear_token({
+            "user_id": int(user_id),
+            "rol": rol
+        })
 
         return {
             "status": "ok",
@@ -248,9 +435,13 @@ async def login(request: Request, data: LoginRequest):
             "token_type": "bearer",
         }
 
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
+    except Exception:
+        print("[LOGIN] Error interno durante la autenticación")
 
+        return {
+            "status": "error",
+            "message": "No fue posible completar el inicio de sesión"
+        }
 
 # ==========================================
 # VERIFICACIÓN FACIAL (protegida con JWT)
@@ -259,6 +450,38 @@ async def login(request: Request, data: LoginRequest):
 @router.post("/verificar")
 @limiter.limit(limite_dinamico)  # límite según quién llama: usuario normal, API key institucional, o anónimo
 async def verificar(request: Request, data: FrameData, usuario=Depends(obtener_usuario_actual)):
+    # Solo se puede verificar el rostro de UNO MISMO: el user_id que llega
+    # en el cuerpo debe ser el del token. Sin esta comprobación, cualquier
+    # usuario con sesión podría comparar su rostro contra el perfil de otra
+    # persona (y escribir filas en su historial). Va ANTES del try para que
+    # el 403 no lo atrape el `except Exception` de más abajo.
+
+
+    # Los administradores pueden verificar otros usuarios.
+    # # Los usuarios normales solamente pueden verificar su propia identidad.
+    if (
+    usuario.get("rol") != "admin"
+    and int(usuario.get("user_id", -1)) != data.user_id
+    ):
+        raise HTTPException(
+        status_code=403,
+        detail="No puedes verificar a otro usuario"
+    )
+
+
+
+    # Bloqueo temporal tras varios intentos fallidos seguidos (ver
+    # shared/intentos_fallidos.py). También va ANTES del try, y antes de
+    # procesar la foto, para no gastar cómputo en quien está bloqueado.
+    
+    if (
+        usuario.get("rol") != "admin"
+        and usuario.get("user_id") != data.user_id
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="No puedes verificar la identidad de otro usuario"
+        )
     try:
         frame = decode_image(data.frame)
         if frame is None:
@@ -274,6 +497,7 @@ async def verificar(request: Request, data: FrameData, usuario=Depends(obtener_u
             # de fraude podría interesar registrar también los intentos
             # fallidos por "no se detectó rostro" — queda como mejora
             # futura si se necesita ese nivel de trazabilidad.
+            intentos_fallidos.registrar_fallo(data.user_id)
             return {"resultado": "FRAUDE", "detalle": "No se detectó rostro"}
 
         similitud = 0.0
@@ -282,10 +506,22 @@ async def verificar(request: Request, data: FrameData, usuario=Depends(obtener_u
         if DB_DISPONIBLE:
             similitud, cantidad_angulos = mejor_similitud_contra_perfil(data.user_id, encoding)
 
-        score = calcular_score(similitud, es_real, confianza_antispoof)
-        resultado = decidir_resultado(score)
-        match = similitud > UMBRAL_SIMILITUD
+        score = calcular_score(similitud, es_real, confianza_antispoof)  # solo informativo
+        resultado = decidir_resultado(similitud, es_real)
+        match = similitud >= UMBRAL_SIMILITUD
         es_deepfake = not es_real
+
+        # Intentos fallidos seguidos -> bloqueo temporal. Un fallo solo se
+        # anota si la comparación realmente ocurrió (hay base de datos): si
+        # SQL Server está caído, no es culpa del usuario.
+        if resultado == "APROBADO":
+            intentos_fallidos.limpiar(data.user_id)
+        elif DB_DISPONIBLE:
+            intentos_fallidos.registrar_fallo(data.user_id)
+            # Guarda la foto del intento rechazado para que un admin pueda ver
+            # quién era (ver shared/evidencia.py: acceso solo admin, borrado
+            # automático y apagable con FRAUDSHIELD_GUARDAR_EVIDENCIA=0).
+            evidencia.guardar_intento(data.user_id, data.frame, "verificacion", similitud, es_real)
 
         # Guardar en el historial es "best effort": si falla (ej. la
         # base de datos se cae justo aquí), igual se le devuelve el
@@ -431,6 +667,85 @@ async def admin_accionar(data: AccionarRequest, usuario=Depends(requerir_admin))
 # ==========================================
 # ADMIN — USUARIOS Y EMPRESAS
 # ==========================================
+
+@router.get("/admin/evidencia")
+async def admin_evidencia(limite: int = 50, usuario=Depends(requerir_admin)):
+    """Lista (sin las fotos) los intentos rechazados que dejaron evidencia,
+    del más reciente al más antiguo. Las fotos se piden una por una con
+    /admin/evidencia/{id}/foto, para no mandar megabytes en cada listado."""
+    if not DB_DISPONIBLE:
+        return {"error": "Sin conexión DB"}
+    limite = max(1, min(limite, 200))
+    evidencia.purgar_si_toca()  # aprovecha para limpiar las que ya vencieron
+    try:
+        with obtener_conexion() as (conn, cursor):
+            cursor.execute(
+                """
+                SELECT TOP (?) E.Id, E.UsuarioId, U.Nombre, E.Origen, E.Similitud, E.EsReal, E.Fecha
+                FROM EvidenciaIntentos E
+                LEFT JOIN Usuarios U ON U.Id = E.UsuarioId
+                ORDER BY E.Fecha DESC
+                """,
+                (limite,),
+            )
+            filas = cursor.fetchall()
+        return {
+            "diasRetencion": evidencia.DIAS_RETENCION,
+            "intentos": [
+                {
+                    "id": f[0],
+                    "usuarioId": f[1],
+                    "usuarioNombre": f[2] or "Desconocido",
+                    "origen": f[3],
+                    "similitud": None if f[4] is None else round(float(f[4]), 3),
+                    "esReal": None if f[5] is None else bool(f[5]),
+                    "fecha": str(f[6]),
+                }
+                for f in filas
+            ],
+        }
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@router.get("/admin/evidencia/{evidencia_id}/foto")
+async def admin_evidencia_foto(evidencia_id: int, usuario=Depends(requerir_admin)):
+    """Devuelve la imagen de UNA evidencia. Exige token de admin (por eso el
+    frontend la pide con fetch y no con un <img src> directo)."""
+    if not DB_DISPONIBLE:
+        raise HTTPException(status_code=503, detail="Sin conexión DB")
+    try:
+        with obtener_conexion() as (conn, cursor):
+            cursor.execute("SELECT Foto FROM EvidenciaIntentos WHERE Id = ?", (evidencia_id,))
+            fila = cursor.fetchone()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    if not fila:
+        raise HTTPException(status_code=404, detail="Evidencia no encontrada")
+    return Response(
+        content=bytes(fila[0]),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store"},  # que el navegador no la guarde en caché
+    )
+
+
+@router.delete("/admin/evidencia/{evidencia_id}")
+async def admin_evidencia_borrar(evidencia_id: int, usuario=Depends(requerir_admin)):
+    """Borra a mano una evidencia (por ejemplo, la de un usuario legítimo
+    que falló por mala luz, o si alguien pide que se elimine su foto)."""
+    if not DB_DISPONIBLE:
+        raise HTTPException(status_code=503, detail="Sin conexión DB")
+    try:
+        with obtener_conexion() as (conn, cursor):
+            cursor.execute("DELETE FROM EvidenciaIntentos WHERE Id = ?", (evidencia_id,))
+            borradas = cursor.rowcount
+            conn.commit()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    if not borradas:
+        raise HTTPException(status_code=404, detail="Evidencia no encontrada")
+    return {"success": True}
+
 
 @router.get("/admin/usuarios")
 async def admin_listar_usuarios(usuario=Depends(requerir_admin)):
@@ -640,3 +955,140 @@ async def admin_cambiar_limite_api_key(api_key_id: int, data: ApiKeyCambiarLimit
         return {"status": "ok"}
     except Exception as e:
         return {"status": "error", "message": str(e)}
+
+
+@router.put("/admin/empresas/{empresa_id}/biometria")
+async def admin_configurar_biometria(
+    empresa_id: int,
+    data: EmpresaConfigRequest,
+    usuario=Depends(requerir_admin)
+):
+    if not DB_DISPONIBLE:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible")
+
+    try:
+        with obtener_conexion() as (conn, cursor):
+            cursor.execute(
+                """
+                UPDATE Empresas
+                SET RequiereBiometria = ?
+                WHERE EmpresaId = ?
+                """,
+                (int(data.requiere_biometria), empresa_id),
+            )
+
+            if cursor.rowcount == 0:
+                raise HTTPException(status_code=404, detail="Empresa no encontrada")
+
+            conn.commit()
+
+        return {
+            "status": "ok",
+            "empresa_id": empresa_id,
+            "requiere_biometria": data.requiere_biometria,
+        }
+
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=500, detail="No se pudo actualizar la empresa")
+
+
+@router.put("/admin/clientes/vincular-biometria")
+async def admin_vincular_cliente_biometria(
+    data: ClienteVincularRequest,
+    usuario=Depends(requerir_admin)
+):
+    if not DB_DISPONIBLE:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible")
+
+    try:
+        with obtener_conexion() as (conn, cursor):
+
+            # Comprobar que la empresa existe.
+            cursor.execute(
+                """
+                SELECT RequiereBiometria
+                FROM Empresas
+                WHERE EmpresaId = ?
+                """,
+                (data.empresa_id,),
+            )
+            empresa = cursor.fetchone()
+
+            if not empresa:
+                raise HTTPException(status_code=404, detail="Empresa no encontrada")
+
+            # Comprobar que el cliente pertenece a esa empresa.
+            cursor.execute(
+                """
+                SELECT ClienteId
+                FROM Clientes
+                WHERE ClienteId = ?
+                """,
+                (data.cliente_id,),
+            )
+            if not cursor.fetchone():
+                raise HTTPException(status_code=404, detail="Cliente no encontrado")
+
+            # Si se proporciona un usuario, debe pertenecer a la empresa
+            # y tener los cuatro ángulos faciales registrados.
+            if data.usuario_id is not None:
+                cursor.execute(
+                    """
+                    SELECT
+                        U.Id,
+                        U.EmpresaId,
+                        (SELECT COUNT(DISTINCT PF.Gesto)
+                         FROM PerfilesFaciales PF
+                         WHERE PF.UsuarioId = U.Id)
+                    FROM Usuarios U
+                    WHERE U.Id = ?
+                    """,
+                    (data.usuario_id,),
+                )
+                user = cursor.fetchone()
+
+                if not user:
+                    raise HTTPException(status_code=404, detail="Usuario biométrico no encontrado")
+
+                if user[1] != data.empresa_id:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="El usuario biométrico no pertenece a esa empresa"
+                    )
+
+                if user[2] != 4:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="El usuario debe tener los cuatro ángulos faciales registrados"
+                    )
+
+            elif bool(empresa[0]):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Esta empresa exige biometría. Debes vincular un usuario facial."
+                )
+
+            cursor.execute(
+                """
+                UPDATE Clientes
+                SET EmpresaId = ?, UsuarioId = ?
+                WHERE ClienteId = ?
+                """,
+                (data.empresa_id, data.usuario_id, data.cliente_id),
+            )
+
+            conn.commit()
+
+        return {
+            "status": "ok",
+            "cliente_id": data.cliente_id,
+            "empresa_id": data.empresa_id,
+            "usuario_id": data.usuario_id,
+        }
+
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=500, detail="No se pudo vincular el cliente")

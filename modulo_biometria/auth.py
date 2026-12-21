@@ -2,6 +2,7 @@ import os  # para leer la clave secreta desde una variable de entorno
 from jose import JWTError, jwt  # librería para crear y verificar tokens JWT
 from datetime import datetime, timedelta
 from fastapi import Depends, HTTPException, status
+from fastapi import HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials, APIKeyHeader  # extrae el token/API key de los headers de la petición
 
 from shared.db import obtener_conexion, DB_DISPONIBLE
@@ -14,7 +15,13 @@ from modulo_biometria.services.security import verificar_api_key
 #
 # En producción, define SECRET_KEY como variable de entorno.
 # Nunca dejes una clave fija en el código fuente subido a un repositorio.
-SECRET_KEY = os.getenv("VISIONSEGURA_SECRET_KEY", "visionsegura_secret")
+SECRET_KEY = os.getenv("VISIONSEGURA_SECRET_KEY")
+
+if not SECRET_KEY or len(SECRET_KEY) < 32:
+    raise RuntimeError(
+        "ERROR DE SEGURIDAD: configura VISIONSEGURA_SECRET_KEY "
+        "con una clave aleatoria de al menos 32 caracteres."
+    )
 ALGORITHM = "HS256"  # algoritmo de firma usado para los tokens JWT
 
 # Objeto de FastAPI que sabe extraer el token del header Authorization
@@ -75,38 +82,48 @@ def requerir_admin(usuario=Depends(obtener_usuario_actual)):
 
 
 def _validar_api_key_contra_db(api_key: str):
-    """Busca todas las API keys ACTIVAS y compara el hash — devuelve los
-    datos de la key si coincide con alguna, o None si no coincide con
-    ninguna o hay algún problema.
+    if not api_key or len(api_key) > 256:
+        return None
 
-    Nota: se recorren todas las keys activas en vez de buscar por el
-    hash exacto en el WHERE porque hashear_api_key() (SHA-256) siempre
-    da el MISMO resultado para la MISMA key — así que si tuviéramos
-    muchísimas API keys activas (miles), sería más eficiente guardar el
-    hash indexado y comparar con WHERE KeyHash = ?. Con la cantidad de
-    integraciones que se esperan (decenas, no miles, por institución),
-    esto es más que suficiente."""
     if not DB_DISPONIBLE:
         return None
 
-    with obtener_conexion() as (conn, cursor):
-        cursor.execute(
-            "SELECT Id, Nombre, EmpresaId, KeyHash FROM ApiKeys WHERE Activa = 1"
-        )
-        filas = cursor.fetchall()
+    try:
+        with obtener_conexion() as (conn, cursor):
+            cursor.execute(
+                """
+                SELECT Id, Nombre, EmpresaId, KeyHash
+                FROM ApiKeys
+                WHERE Activa = 1
+                """
+            )
 
-        for fila in filas:
-            key_id, nombre, empresa_id, key_hash = fila
-            if verificar_api_key(api_key, key_hash):
-                # Se actualiza cuándo fue la última vez que se usó esta
-                # key — útil para que el admin detecte integraciones
-                # abandonadas o sospechosamente inactivas.
-                cursor.execute(
-                    "UPDATE ApiKeys SET UltimoUso = GETDATE() WHERE Id = ?",
-                    (key_id,),
-                )
-                conn.commit()
-                return {"api_key_id": key_id, "nombre": nombre, "empresa_id": empresa_id}
+            filas = cursor.fetchall()
+
+            for fila in filas:
+                key_id, nombre, empresa_id, key_hash = fila
+
+                if verificar_api_key(api_key, key_hash):
+                    cursor.execute(
+                        """
+                        UPDATE ApiKeys
+                        SET UltimoUso = GETDATE()
+                        WHERE Id = ?
+                        """,
+                        (key_id,)
+                    )
+
+                    conn.commit()
+
+                    return {
+                        "api_key_id": key_id,
+                        "nombre": nombre,
+                        "empresa_id": empresa_id
+                    }
+
+    except Exception:
+        # No revelar detalles internos de la base de datos.
+        return None
 
     return None
 

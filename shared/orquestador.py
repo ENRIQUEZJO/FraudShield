@@ -9,8 +9,8 @@ REGLA DE NEGOCIO (decisión de diseño, revisar con el banco más adelante):
 1. Si la biometría da FRAUDE (deepfake o rostro no coincide), se
    rechaza de inmediato — no tiene sentido evaluar el riesgo de una
    transacción si no se pudo confirmar quién la está haciendo.
-2. Si la biometría es APROBADO o REVISION_MANUAL, se evalúa también
-   el riesgo de la transacción con modulo_antifraude.
+2. Si la biometría es APROBADO, se evalúa también el riesgo de la
+   transacción con modulo_antifraude.
 3. El veredicto final toma la señal MÁS restrictiva entre ambos
    motores (identidad y riesgo transaccional).
 """
@@ -18,8 +18,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel
-
+from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 from modulo_biometria.auth import obtener_usuario_actual, obtener_usuario_o_api_key
 from shared.rate_limiting import limiter, limite_dinamico
 from modulo_biometria.services.face_engine import (
@@ -28,6 +27,7 @@ from modulo_biometria.services.face_engine import (
     UMBRAL_SIMILITUD,
 )
 from shared.db import obtener_conexion, DB_DISPONIBLE
+from shared import evidencia, intentos_fallidos
 # Se reutilizan estas funciones ya definidas en modulo_biometria/router.py
 # en vez de duplicar la lógica aquí — así, si algo cambia (ej. el bug de
 # similitud que se corrigió), se corrige en un solo lugar.
@@ -49,26 +49,154 @@ _historial_memoria: list[dict] = []
 _MAX_HISTORIAL = 200
 
 
+
 class TransferenciaCompletaRequest(BaseModel):
-    """Todo lo que el frontend manda en un solo request para procesar
-    una transferencia completa (identidad + riesgo)."""
-    # --- datos para verificación biométrica ---
-    frame: str      # foto en vivo, en base64
-    user_id: int    # de quién dice ser la persona (se valida contra el token, ver más abajo)
-    # --- datos para evaluación de riesgo ---
+    """Datos para procesar una transferencia con biometría."""
+
+    # Identidad biométrica
+    frame: str
+    user_id: int
+
+    # Cliente real del módulo antifraude
+    cliente_id: int
+
+    # Datos de la transferencia
     monto: float
     cuenta_destino: str
     llamada_activa: bool
     tiempo_desde_deposito_minutos: float
     datos_copiados: bool = False
-    # --- ubicación (opcional — el usuario puede negar el permiso) ---
+
+    # Ubicación opcional
     latitud: Optional[float] = None
     longitud: Optional[float] = None
 
 
+    @field_validator("cuenta_destino")
+    @classmethod
+    def validar_cuenta(cls, valor):
+        if not valor or not valor.strip():
+            raise ValueError("La cuenta destino es obligatoria")
+
+        if any(ord(c) < 32 for c in valor):
+            raise ValueError("La cuenta destino contiene caracteres inválidos")
+
+        return valor
+
+    @model_validator(mode="after")
+    def validar_ubicacion(self):
+        if (self.latitud is None) != (self.longitud is None):
+            raise ValueError(
+                "Debes enviar latitud y longitud juntas"
+            )
+
+        return self
+
+def _usuario_pertenece_empresa(user_id: int, empresa_id: int) -> bool:
+    """
+    Comprueba que el usuario biométrico pertenezca a la empresa
+    asociada a la API key que está realizando la operación.
+    """
+    if not DB_DISPONIBLE or not empresa_id:
+        return False
+
+    try:
+        with obtener_conexion() as (conn, cursor):
+            cursor.execute(
+                """
+                SELECT 1
+                FROM Usuarios
+                WHERE Id = ? AND EmpresaId = ?
+                """,
+                (user_id, empresa_id),
+            )
+            return cursor.fetchone() is not None
+
+    except Exception as e:
+        print(f"[SEGURIDAD] No se pudo comprobar la empresa: {e}")
+        return False
+
 def _url_mapa(lat, lon):
     """Arma un link de Google Maps a partir de lat/lon, o None si falta alguno de los dos."""
     return f"https://www.google.com/maps?q={lat},{lon}" if lat is not None and lon is not None else None
+
+
+def validar_cliente_biometrico(cliente_id: int, user_id: int, autenticacion: dict):
+    """
+    Verifica que el cliente esté vinculado al usuario biométrico
+    correcto y que la empresa que llama tenga autorización.
+    """
+    if not DB_DISPONIBLE:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible")
+
+    with obtener_conexion() as (conn, cursor):
+        cursor.execute(
+            """
+            SELECT
+                C.EmpresaId,
+                C.UsuarioId,
+                E.RequiereBiometria,
+                U.EmpresaId,
+                (SELECT COUNT(DISTINCT PF.Gesto)
+                 FROM PerfilesFaciales PF
+                 WHERE PF.UsuarioId = U.Id)
+            FROM Clientes C
+            LEFT JOIN Empresas E ON E.EmpresaId = C.EmpresaId
+            LEFT JOIN Usuarios U ON U.Id = C.UsuarioId
+            WHERE C.ClienteId = ?
+            """,
+            (cliente_id,),
+        )
+
+        fila = cursor.fetchone()
+
+        if not fila:
+            raise HTTPException(status_code=404, detail="Cliente antifraude no encontrado")
+
+        empresa_id, usuario_vinculado, requiere_biometria, empresa_usuario, cantidad_angulos = fila
+
+        # El orquestador siempre exige un vínculo biométrico.
+        # Para empresas opcionales que no quieran biometría, se utiliza /evaluar.
+        if usuario_vinculado is None:
+            raise HTTPException(
+                status_code=403,
+                detail="Este cliente no tiene un usuario biométrico vinculado"
+            )
+
+        if usuario_vinculado != user_id:
+            raise HTTPException(
+                status_code=403,
+                detail="El usuario biométrico no corresponde a este cliente"
+            )
+
+        if empresa_id is None or empresa_usuario != empresa_id:
+            raise HTTPException(
+                status_code=403,
+                detail="El usuario y el cliente no pertenecen a la misma empresa"
+            )
+
+        if cantidad_angulos != 4:
+            raise HTTPException(
+                status_code=403,
+                detail="El usuario no tiene un perfil biométrico completo"
+            )
+
+        if autenticacion.get("tipo") == "api_key":
+            if autenticacion.get("empresa_id") != empresa_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="La API key no está autorizada para esta empresa"
+                )
+
+        elif autenticacion.get("tipo") == "usuario":
+            if (
+                autenticacion.get("user_id") != user_id
+                and autenticacion.get("rol") != "admin"
+            ):
+                raise HTTPException(status_code=403, detail="Usuario no autorizado")
+
+        else:
+            raise HTTPException(status_code=401, detail="Autenticación no válida")
 
 
 def _verificar_identidad(frame_b64: str, user_id: int) -> dict:
@@ -89,12 +217,12 @@ def _verificar_identidad(frame_b64: str, user_id: int) -> dict:
         similitud, _ = mejor_similitud_contra_perfil(user_id, encoding)
 
     score = calcular_score(similitud, es_real, confianza_antispoof)
-    resultado = decidir_resultado(score)
+    resultado = decidir_resultado(similitud, es_real)
 
     return {
         "resultado": resultado,
         "score": score,
-        "coincidencia": similitud > UMBRAL_SIMILITUD,
+        "coincidencia": similitud >= UMBRAL_SIMILITUD,
         "similitud": round(similitud, 3),
         "deepfake": not es_real,
         "confianza_antispoof": round(confianza_antispoof, 3),
@@ -178,11 +306,48 @@ async def procesar_transferencia(
     #   integración legítimamente actúa en nombre de miles de clientes
     #   distintos de ese banco, así que no tendría sentido exigir que
     #   coincida con "la identidad de la API key".
-    if cliente.get("tipo") == "usuario":
-        if cliente.get("user_id") != data.user_id and cliente.get("rol") != "admin":
-            raise HTTPException(status_code=403, detail="No autorizado para procesar una transferencia de otro usuario")
+    
+    tipo_cliente = cliente.get("tipo")
+    
+    # Caso 1: usuario autenticado mediante JWT.
+    if tipo_cliente == "usuario":
+        user_id_token = cliente.get("user_id")
+    rol = cliente.get("rol")
 
-    identidad = _verificar_identidad(data.frame, data.user_id)
+    # Un usuario normal solo puede operar sobre su propia identidad.
+    if rol != "admin" and user_id_token != data.user_id:
+        raise HTTPException(
+            status_code=403,
+            detail="No puedes procesar transferencias de otro usuario"
+        )
+        
+    # Caso 2: integración autenticada mediante API key.
+    elif tipo_cliente == "api_key":
+        empresa_id = cliente.get("empresa_id")
+
+    # Las API keys sin empresa asignada no pueden procesar transferencias.
+    if empresa_id is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Esta API key no tiene una empresa autorizada"
+        )
+
+    # La empresa de la API key debe coincidir con la del usuario.
+    if not _usuario_pertenece_empresa(data.user_id, int(empresa_id)):
+        raise HTTPException(
+            status_code=403,
+            detail="La API key no está autorizada para operar con este usuario"
+        )
+    else:
+        raise HTTPException(
+        status_code=401,
+        detail="Tipo de autenticación no válido"
+        )
+        validar_cliente_biometrico(
+            cliente_id=data.cliente_id,
+            user_id=data.user_id,
+            autenticacion=cliente,
+        )
 
     if identidad["resultado"] == "ERROR":
         raise HTTPException(status_code=400, detail=identidad["detalle"])
@@ -191,7 +356,7 @@ async def procesar_transferencia(
     if identidad["resultado"] != "FRAUDE":
         try:
             riesgo = antifraude_pipeline.procesar_evaluacion({
-                "cliente_id": data.user_id,
+                "cliente_id": data.cliente_id,
                 "monto": data.monto,
                 "cuenta_destino": data.cuenta_destino,
                 "llamada_activa": data.llamada_activa,
@@ -216,21 +381,54 @@ async def procesar_transferencia(
 
     # Intenta guardar en SQL Server; si no se puede, se usa el respaldo
     # en memoria para que el historial del dashboard siga funcionando.
-    guardado = _guardar_en_db(data.user_id, data, resultado_final)
-    if not guardado:
-        _historial_memoria.insert(0, {
-            "user_id": data.user_id,
-            "monto": data.monto,
-            "cuenta_destino": data.cuenta_destino,
-            "latitud": data.latitud,
-            "longitud": data.longitud,
-            "mapa_url": _url_mapa(data.latitud, data.longitud),
-            **resultado_final,
-            "fecha": datetime.now(timezone.utc).isoformat(),
-        })
-        del _historial_memoria[_MAX_HISTORIAL:]
 
-    return resultado_final
+def _guardar_en_db(
+    user_id: int,
+    cliente_id: int,
+    data: TransferenciaCompletaRequest,
+    resultado_final: dict
+) -> bool:
+    """Guarda el resultado integrado de biometría y antifraude."""
+
+    if not DB_DISPONIBLE:
+        return False
+
+    try:
+        with obtener_conexion() as (conn, cursor):
+            cursor.execute(
+                """
+                INSERT INTO VerificacionesTransferencia
+                (
+                    UsuarioId,
+                    ClienteId,
+                    Monto,
+                    CuentaDestino,
+                    Veredicto,
+                    MotivoPrincipal,
+                    Latitud,
+                    Longitud
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    cliente_id,
+                    data.monto,
+                    data.cuenta_destino,
+                    resultado_final["veredicto"],
+                    resultado_final["motivo_principal"],
+                    data.latitud,
+                    data.longitud,
+                ),
+            )
+            conn.commit()
+
+        return True
+
+    except Exception as e:
+        print(f"[shared/orquestador] Error guardando transferencia: {e}")
+        return False
+
 
 
 @router.get("/historial")
