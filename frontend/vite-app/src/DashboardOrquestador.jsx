@@ -1,8 +1,5 @@
-// DashboardOrquestador.jsx — pestaña "Orquestador" del Dashboard: el
-// flujo más completo de prueba, combina captura facial automática +
-// datos de una transacción, y llama al endpoint que evalúa AMBAS cosas
-// juntas (identidad + riesgo) en un solo veredicto.
-import { useEffect, useRef, useState } from "react";
+
+import { useCallback, useEffect, useRef, useState } from "react";
 import { procesarTransferencia, historialOrquestador } from "../api";
 import { useDeteccionGestoFacial } from "./useDeteccionGestoFacial";
 import { obtenerUbicacion } from "./ubicacion";
@@ -15,189 +12,384 @@ const FORM_INICIAL = {
   datos_copiados: false,
 };
 
-const DEBOUNCE_AUTO_ENVIO_MS = 900;  // espera tras completar todo, antes de auto-procesar
+const DEBOUNCE_AUTO_ENVIO_MS = 900;
 
 export default function DashboardOrquestador() {
-  const [data, setData] = useState([]);              // historial de transferencias procesadas
+  const [data, setData] = useState([]);
   const [form, setForm] = useState(FORM_INICIAL);
-  const [frame, setFrame] = useState(null);            // la foto ya capturada (o null si aún no se ha tomado)
+  const [frame, setFrame] = useState(null);
   const [enviando, setEnviando] = useState(false);
-  const [ultimoResultado, setUltimoResultado] = useState(null);  // el veredicto de la última transferencia procesada, para mostrarlo destacado
-  const [ubicacion, setUbicacion] = useState(null);    // { latitud, longitud } | null
+  const [ultimoResultado, setUltimoResultado] = useState(null);
+  const [ubicacion, setUbicacion] = useState(null);
+
   const videoRef = useRef(null);
   const [camaraLista, setCamaraLista] = useState(false);
+
   const yaEnviadoAutoRef = useRef(false);
   const debounceRef = useRef(null);
+  const enviandoRef = useRef(false);
 
-  const cargarHistorial = () => {
-    historialOrquestador().then(setData);
-  };
+  const cargarHistorial = useCallback(() => {
+    historialOrquestador()
+      .then(setData)
+      .catch((error) => {
+        console.error("Error cargando historial:", error);
+      });
+  }, []);
 
-  // Se ejecuta una sola vez al montar: carga el historial y pide ubicación.
+  // Cargar historial y ubicación.
   useEffect(() => {
     cargarHistorial();
-    obtenerUbicacion().then(setUbicacion);
-  }, []);
 
-  // Efecto separado para la cámara (se mantiene aparte por claridad —
-  // son dos responsabilidades distintas, aunque ambas corran "al montar").
+    obtenerUbicacion()
+      .then(setUbicacion)
+      .catch((error) => {
+        console.error("Error obteniendo ubicación:", error);
+      });
+  }, [cargarHistorial]);
+
+  // Inicializar cámara.
   useEffect(() => {
-    navigator.mediaDevices.getUserMedia({ video: true }).then((stream) => {
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        videoRef.current.onloadedmetadata = () => setCamaraLista(true);
+    let streamActivo = null;
+    let cancelado = false;
+
+    const iniciarCamara = async () => {
+      try {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error("El navegador no permite acceder a la cámara.");
+        }
+
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+        });
+
+        streamActivo = stream;
+
+        if (cancelado) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+
+          videoRef.current.onloadedmetadata = () => {
+            setCamaraLista(true);
+          };
+
+          await videoRef.current.play();
+        }
+      } catch (error) {
+        console.error("Error iniciando cámara:", error);
+        alert("No se pudo iniciar la cámara. Verifica los permisos.");
       }
-    });
+    };
+
+    iniciarCamara();
+
+    return () => {
+      cancelado = true;
+
+      if (streamActivo) {
+        streamActivo.getTracks().forEach((track) => track.stop());
+      }
+    };
   }, []);
 
-  const capturarFoto = () => {
-    const canvas = document.createElement("canvas");
-    canvas.width = 640;
-    canvas.height = 480;
-    canvas.getContext("2d").drawImage(videoRef.current, 0, 0, 640, 480);
-    setFrame(canvas.toDataURL("image/jpeg"));
-  };
+  // Capturar fotografía manualmente o mediante detección facial.
+  const capturarFoto = useCallback(() => {
+    const video = videoRef.current;
 
-  // Detección automática de rostro centrado — igual que en Camera.jsx.
-  // Se desactiva sola en cuanto ya hay una foto capturada (!frame se
-  // vuelve false), así no sigue analizando video innecesariamente.
-  const { cargandoModelo, errorModelo, progreso } = useDeteccionGestoFacial({
+    if (
+      !video ||
+      video.readyState < 2 ||
+      !video.videoWidth ||
+      !video.videoHeight
+    ) {
+      console.warn("La cámara todavía no está preparada.");
+      return null;
+    }
+
+    const canvas = document.createElement("canvas");
+
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+
+    const contexto = canvas.getContext("2d");
+
+    if (!contexto) {
+      console.error("No se pudo preparar la captura.");
+      return null;
+    }
+
+    contexto.drawImage(
+      video,
+      0,
+      0,
+      canvas.width,
+      canvas.height
+    );
+
+    const imagen = canvas.toDataURL("image/jpeg", 0.90);
+
+    if (!imagen || imagen.length < 1000) {
+      console.error("La fotografía capturada no es válida.");
+      return null;
+    }
+
+    setFrame(imagen);
+
+    return imagen;
+  }, []);
+
+  // Detección facial automática.
+  const {
+    cargandoModelo,
+    errorModelo,
+    progreso,
+  } = useDeteccionGestoFacial({
     videoRef,
     gestoObjetivo: "centro",
     activo: camaraLista && !frame && !enviando,
     onGestoDetectado: capturarFoto,
   });
 
+  // Cambios del formulario.
   const manejarCambio = (campo, valor) => {
-    setForm((prev) => ({ ...prev, [campo]: valor }));
+    setForm((prev) => ({
+      ...prev,
+      [campo]: valor,
+    }));
   };
 
   const formCompleto =
-    form.monto !== "" && form.cuenta_destino !== "" && form.tiempo_desde_deposito_minutos !== "";
+    form.monto !== "" &&
+    form.cuenta_destino.trim() !== "" &&
+    form.tiempo_desde_deposito_minutos !== "" &&
+    Number.isFinite(Number(form.monto)) &&
+    Number(form.monto) > 0 &&
+    Number.isFinite(Number(form.tiempo_desde_deposito_minutos)) &&
+    Number(form.tiempo_desde_deposito_minutos) >= 0;
 
-  const procesar = async () => {
-    if (!frame || !formCompleto || enviando) return;  // no se puede procesar sin foto Y datos completos
-
-    setEnviando(true);
-    const userId = localStorage.getItem("user_id");  // el backend valida que este ID coincida con el del token (ver shared/orquestador.py)
-    const resultado = await procesarTransferencia({
-      frame,
-      user_id: parseInt(userId, 10),
-      monto: parseFloat(form.monto),
-      cuenta_destino: form.cuenta_destino,
-      llamada_activa: form.llamada_activa,
-      tiempo_desde_deposito_minutos: parseFloat(form.tiempo_desde_deposito_minutos),
-      datos_copiados: form.datos_copiados,
-      latitud: ubicacion?.latitud ?? null,
-      longitud: ubicacion?.longitud ?? null,
-    });
-
-    setUltimoResultado(resultado);   // se muestra en la tarjeta destacada de arriba
-    setEnviando(false);
-    setForm(FORM_INICIAL);
-    setFrame(null);                  // se borra la foto también, para forzar una nueva captura en el siguiente intento
-    yaEnviadoAutoRef.current = false;
-    cargarHistorial();
-  };
-
-  // Auto-envío: en cuanto hay foto Y los campos requeridos están
-  // llenos, espera un momento (por si el usuario sigue escribiendo) y
-  // procesa solo — sin necesitar el botón. yaEnviadoAutoRef evita
-  // disparar dos veces para el mismo conjunto de datos.
-  useEffect(() => {
-    if (frame && formCompleto && !enviando && !yaEnviadoAutoRef.current) {
-      clearTimeout(debounceRef.current);
-      debounceRef.current = setTimeout(() => {
-        yaEnviadoAutoRef.current = true;
-        procesar();
-      }, DEBOUNCE_AUTO_ENVIO_MS);
-    }
-    return () => clearTimeout(debounceRef.current);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [frame, formCompleto, form.monto, form.cuenta_destino, form.tiempo_desde_deposito_minutos, form.llamada_activa, form.datos_copiados]);
-
-  const manejarSubmitManual = (e) => {
-    e.preventDefault();
-    if (!frame) {
-      alert("Espera a que se capture la foto (o captúrala manualmente) antes de procesar.");
+  // Enviar transferencia al backend.
+  const procesar = useCallback(async (imagen) => {
+    if (
+      !imagen ||
+      !formCompleto ||
+      enviandoRef.current ||
+      yaEnviadoAutoRef.current
+    ) {
       return;
     }
+
     clearTimeout(debounceRef.current);
+
+    enviandoRef.current = true;
     yaEnviadoAutoRef.current = true;
-    procesar();
+    setEnviando(true);
+
+    try {
+      const userId = localStorage.getItem("user_id");
+
+      if (!userId || !Number.isInteger(Number(userId))) {
+        throw new Error("No se encontró un usuario válido. Inicia sesión nuevamente.");
+      }
+
+      const resultado = await procesarTransferencia({
+        frame: imagen,
+        user_id: parseInt(userId, 10),
+        monto: parseFloat(form.monto),
+        cuenta_destino: form.cuenta_destino.trim(),
+        llamada_activa: form.llamada_activa,
+        tiempo_desde_deposito_minutos: parseFloat(
+          form.tiempo_desde_deposito_minutos
+        ),
+        datos_copiados: form.datos_copiados,
+        latitud: ubicacion?.latitud ?? null,
+        longitud: ubicacion?.longitud ?? null,
+      });
+
+      setUltimoResultado(resultado);
+
+      setForm({ ...FORM_INICIAL });
+      setFrame(null);
+
+      cargarHistorial();
+
+    } catch (error) {
+      console.error("Error procesando transferencia:", error);
+
+      const mensaje =
+        error?.response?.data?.detail ||
+        error?.message ||
+        "No se pudo procesar la transferencia.";
+
+      alert(mensaje);
+
+    } finally {
+      enviandoRef.current = false;
+      yaEnviadoAutoRef.current = false;
+      setEnviando(false);
+    }
+  }, [form, formCompleto, ubicacion, cargarHistorial]);
+
+  // Autoenvío cuando existe foto y el formulario está completo.
+  useEffect(() => {
+    if (
+      frame &&
+      formCompleto &&
+      !enviando &&
+      !enviandoRef.current &&
+      !yaEnviadoAutoRef.current
+    ) {
+      clearTimeout(debounceRef.current);
+
+      debounceRef.current = setTimeout(() => {
+        procesar(frame);
+      }, DEBOUNCE_AUTO_ENVIO_MS);
+    }
+
+    return () => {
+      clearTimeout(debounceRef.current);
+    };
+  }, [frame, formCompleto, enviando, form, procesar]);
+
+  // Botón único: capturar y procesar inmediatamente.
+  const manejarSubmitManual = async (e) => {
+    e.preventDefault();
+
+    if (enviandoRef.current) return;
+
+    if (!camaraLista) {
+      alert("Espera a que la cámara esté lista.");
+      return;
+    }
+
+    if (!formCompleto) {
+      alert("Completa correctamente los datos de la transferencia.");
+      return;
+    }
+
+    clearTimeout(debounceRef.current);
+
+    const imagen = capturarFoto();
+
+    if (!imagen) {
+      alert("No se pudo capturar la fotografía. Inténtalo nuevamente.");
+      return;
+    }
+
+    await procesar(imagen);
   };
 
   return (
     <div className="dashboard-section">
-      <h3>🧩 Orquestador — Identidad + riesgo en un solo flujo</h3>
+      <h3>
+        🧩 Orquestador — Identidad + riesgo en un solo flujo
+      </h3>
 
       <form className="mini-form" onSubmit={manejarSubmitManual}>
         <div className="camara-deteccion-wrap">
-          <video ref={videoRef} autoPlay muted width="220" />
-          {/* Barra de progreso solo mientras no hay foto capturada todavía */}
+          <video
+            ref={videoRef}
+            autoPlay
+            muted
+            playsInline
+            width="220"
+          />
+
           {!errorModelo && !frame && (
             <div className="barra-progreso-gesto">
-              <div className="barra-progreso-gesto-relleno" style={{ width: `${progreso * 100}%` }} />
+              <div
+                className="barra-progreso-gesto-relleno"
+                style={{ width: `${progreso * 100}%` }}
+              />
             </div>
           )}
-          {frame && <span className="text-ok">✔ Foto capturada</span>}
-          {!frame && !errorModelo && !cargandoModelo && (
-            <span className="login-subtitle">Mira a la cámara — se captura sola</span>
-          )}
-          {errorModelo && <span className="login-error">{errorModelo}</span>}
-        </div>
 
-        {/* Solo aparece una vez que ya hay foto, por si salió mal y quieres repetirla */}
-        {frame && (
-          <button type="button" className="button" onClick={capturarFoto}>
-            Volver a capturar
-          </button>
-        )}
+          {frame && (
+            <span className="text-ok">
+              ✔ Foto capturada
+            </span>
+          )}
+
+          {!frame && !errorModelo && !cargandoModelo && (
+            <span className="login-subtitle">
+              Mira a la cámara — se captura automáticamente.
+            </span>
+          )}
+
+          {errorModelo && (
+            <span className="login-error">
+              {errorModelo}
+            </span>
+          )}
+
+          {!camaraLista && (
+            <span className="login-subtitle">
+              Iniciando cámara...
+            </span>
+          )}
+        </div>
 
         <input
           type="number"
           step="0.01"
+          min="0.01"
           placeholder="Monto"
           value={form.monto}
-          onChange={(e) => manejarCambio("monto", e.target.value)}
+          onChange={(e) =>
+            manejarCambio("monto", e.target.value)
+          }
           required
         />
+
         <input
           type="text"
           placeholder="Cuenta destino"
           value={form.cuenta_destino}
-          onChange={(e) => manejarCambio("cuenta_destino", e.target.value)}
+          onChange={(e) =>
+            manejarCambio("cuenta_destino", e.target.value)
+          }
           required
         />
+
         <input
           type="number"
           step="0.1"
+          min="0"
           placeholder="Min. desde depósito"
           value={form.tiempo_desde_deposito_minutos}
-          onChange={(e) => manejarCambio("tiempo_desde_deposito_minutos", e.target.value)}
+          onChange={(e) =>
+            manejarCambio(
+              "tiempo_desde_deposito_minutos",
+              e.target.value
+            )
+          }
           required
         />
+
         <label className="checkbox-label">
           <input
             type="checkbox"
             checked={form.llamada_activa}
-            onChange={(e) => manejarCambio("llamada_activa", e.target.checked)}
+            onChange={(e) =>
+              manejarCambio("llamada_activa", e.target.checked)
+            }
           />
           Llamada activa
         </label>
+
         <label className="checkbox-label">
           <input
             type="checkbox"
             checked={form.datos_copiados}
-            onChange={(e) => manejarCambio("datos_copiados", e.target.checked)}
+            onChange={(e) =>
+              manejarCambio("datos_copiados", e.target.checked)
+            }
           />
           Datos copiados
         </label>
-
-        {/* Aviso de que el auto-envío está por dispararse (solo si ya hay foto Y formulario completo) */}
-        {frame && formCompleto && !enviando && (
-          <span className="login-subtitle">Procesando automáticamente en un momento...</span>
-        )}
 
         <span className="login-subtitle">
           {ubicacion
@@ -205,32 +397,56 @@ export default function DashboardOrquestador() {
             : "📍 Sin ubicación (permiso no concedido o no disponible)"}
         </span>
 
-        {/* Respaldo manual: siempre disponible, además del auto-envío */}
-        <button className="button" type="submit" disabled={enviando}>
-          {enviando ? "Procesando..." : "Procesar manualmente"}
+        <button
+          className="button"
+          type="submit"
+          disabled={!camaraLista || !formCompleto || enviando}
+        >
+          {enviando
+            ? "Capturando y procesando..."
+            : "📸 Capturar y procesar"}
         </button>
+
+        <span className="login-subtitle">
+          Al pulsar el botón se captura la fotografía y se envía
+          junto con los datos para evaluar la transferencia.
+        </span>
       </form>
 
-      {/* Tarjeta destacada con el resultado del último procesamiento, verde/roja según el veredicto */}
       {ultimoResultado && (
-        <div className={`resultado-box ${ultimoResultado.veredicto === "APROBADA" ? "resultado-ok" : "resultado-bad"}`}>
-          <b>Veredicto:</b> {ultimoResultado.veredicto} — {ultimoResultado.motivo_principal}
+        <div
+          className={`resultado-box ${
+            ultimoResultado.veredicto === "APROBADA"
+              ? "resultado-ok"
+              : "resultado-bad"
+          }`}
+        >
+          <b>Veredicto:</b> {ultimoResultado.veredicto}
+          {" — "}
+          {ultimoResultado.motivo_principal}
         </div>
       )}
 
-      {/* Resumen rápido con contadores calculados a partir del historial */}
       <div className="resumen-fila">
-        <p><strong>Total procesadas:</strong> {data.length}</p>
-        <p style={{ color: "#4ade80" }}>
-          <strong>Aprobadas:</strong> {data.filter((x) => x.veredicto === "APROBADA").length}
+        <p>
+          <strong>Total procesadas:</strong> {data.length}
         </p>
+
+        <p style={{ color: "#4ade80" }}>
+          <strong>Aprobadas:</strong>{" "}
+          {data.filter((x) => x.veredicto === "APROBADA").length}
+        </p>
+
         <p style={{ color: "#f87171" }}>
-          <strong>Rechazadas:</strong> {data.filter((x) => x.veredicto === "RECHAZADA").length}
+          <strong>Rechazadas:</strong>{" "}
+          {data.filter((x) => x.veredicto === "RECHAZADA").length}
         </p>
       </div>
 
       {data.length === 0 ? (
-        <p className="dashboard-vacio">Sin transferencias procesadas todavía.</p>
+        <p className="dashboard-vacio">
+          Sin transferencias procesadas todavía.
+        </p>
       ) : (
         <table width="100%">
           <thead>
@@ -244,26 +460,46 @@ export default function DashboardOrquestador() {
               <th>Fecha</th>
             </tr>
           </thead>
+
           <tbody>
             {data.map((v, i) => (
               <tr key={i}>
                 <td>{v.user_id}</td>
                 <td>${v.monto}</td>
                 <td>{v.cuenta_destino}</td>
-                <td className={v.veredicto === "APROBADA" ? "text-ok" : "text-bad"}>
+
+                <td
+                  className={
+                    v.veredicto === "APROBADA"
+                      ? "text-ok"
+                      : "text-bad"
+                  }
+                >
                   {v.veredicto}
                 </td>
+
                 <td>{v.motivo_principal}</td>
+
                 <td>
                   {v.mapa_url ? (
-                    <a href={v.mapa_url} target="_blank" rel="noreferrer" className="login-link">
+                    <a
+                      href={v.mapa_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="login-link"
+                    >
                       Ver mapa
                     </a>
                   ) : (
                     "-"
                   )}
                 </td>
-                <td>{v.fecha ? v.fecha.split(".")[0].replace("T", " ") : "-"}</td>
+
+                <td>
+                  {v.fecha
+                    ? v.fecha.split(".")[0].replace("T", " ")
+                    : "-"}
+                </td>
               </tr>
             ))}
           </tbody>

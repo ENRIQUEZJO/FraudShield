@@ -1,4 +1,5 @@
 import secrets
+import hmac
 import hashlib  # para hashear las API keys (SHA-256 — distinto de bcrypt, ver nota abajo)
 from passlib.context import CryptContext  # librería para hashear/verificar contraseñas de forma segura
 
@@ -51,6 +52,14 @@ def hashear_api_key(api_key: str) -> str:
 
 
 def verificar_api_key(api_key_recibida: str, hash_guardado: str) -> bool:
-    """Compara una API key recibida (ej. en el header X-API-Key de una
-    petición) contra el hash guardado en la base de datos."""
-    return hashear_api_key(api_key_recibida) == hash_guardado
+    if not api_key_recibida or not hash_guardado:
+        return False
+
+    hash_recibido = hashear_api_key(api_key_recibida)
+
+    return hmac.compare_digest(
+        hash_recibido,
+        hash_guardado
+    )
+'''Esto evita comparaciones normales que pueden 
+filtrar información por diferencias de tiempo.'''    

@@ -76,7 +76,10 @@ export const registrar = async (nombre, email, password, documento, fotos, empre
     try {
         const res = await fetch(`${API_URL}/register`, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            // authHeaders() solo agrega el token si hay una sesión iniciada: así,
+            // cuando un ADMIN registra a alguien desde el panel, el backend sabe
+            // que puede asignarle una empresa (en un registro anónimo se ignora).
+            headers: { "Content-Type": "application/json", ...authHeaders() },
             body: JSON.stringify({ nombre, email, password, documento, fotos, empresa_id: empresaId }),
         });
         return await res.json();
@@ -103,6 +106,16 @@ export const verificar = async (frame) => {
                 user_id: parseInt(userId),
             }),
         });
+
+        // 429 = demasiados intentos fallidos seguidos (o demasiadas peticiones).
+        if (res.status === 429) {
+            const info = await res.json().catch(() => ({}));
+            return {
+                resultado: "BLOQUEADO",
+                detalle: info.detail || info.detalle || "Demasiados intentos. Intenta más tarde.",
+                sistema: "VisionSegura",
+            };
+        }
 
         if (!res.ok) {
             throw new Error("Error en la verificación");
@@ -347,5 +360,49 @@ export const adminCambiarLimiteApiKey = async (id, limiteRps) => {
     } catch (error) {
         console.error(error);
         return { status: "error", message: error.message };
+    }
+};
+
+// ─── Evidencia de intentos rechazados (solo admin) ──────────────────────────
+// Devuelve { diasRetencion, intentos: [...] } (sin las fotos: pesan mucho).
+export const obtenerEvidencia = async (limite = 50) => {
+    try {
+        const res = await fetch(`${API_URL}/admin/evidencia?limite=${limite}`, {
+            headers: { ...authHeaders() },
+        });
+        if (!res.ok) throw new Error("No se pudo obtener la evidencia");
+        return await res.json();
+    } catch (error) {
+        console.error(error);
+        return { diasRetencion: null, intentos: [], error: error.message };
+    }
+};
+
+// Pide UNA foto con el token y devuelve una URL temporal (blob:) para usarla
+// en un <img>. No se puede poner el token en un <img src> directo, por eso
+// se descarga con fetch.
+export const obtenerFotoEvidencia = async (id) => {
+    try {
+        const res = await fetch(`${API_URL}/admin/evidencia/${id}/foto`, {
+            headers: { ...authHeaders() },
+        });
+        if (!res.ok) throw new Error("No se pudo cargar la foto");
+        return URL.createObjectURL(await res.blob());
+    } catch (error) {
+        console.error(error);
+        return null;
+    }
+};
+
+export const borrarEvidencia = async (id) => {
+    try {
+        const res = await fetch(`${API_URL}/admin/evidencia/${id}`, {
+            method: "DELETE",
+            headers: { ...authHeaders() },
+        });
+        return await res.json();
+    } catch (error) {
+        console.error(error);
+        return { success: false, error: error.message };
     }
 };

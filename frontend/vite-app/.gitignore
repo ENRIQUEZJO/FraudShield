@@ -22,3 +22,39 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+# Variables de entorno y secretos
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+venv/
+.venv/
+
+# Logs
+*.log
+logs/
+
+# Archivos temporales
+*.tmp
+*.bak
+*.swp
+
+# Configuración local
+.vscode/
+.idea/
+
+# Node
+node_modules/
+dist/
+coverage/
+
+# Certificados privados
+*.pem
+*.key
+*.p12
+*.pfx

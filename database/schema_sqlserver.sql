@@ -103,6 +103,31 @@ IF NOT EXISTS (
 ALTER TABLE Verificaciones ADD Score INT DEFAULT 0;
 GO
 
+-- Evidencia de intentos rechazados: la FOTO de quien intentó verificarse y fue
+-- rechazado (FRAUDE, con un rostro detectado), para que un admin pueda ver
+-- después quién era. Son datos sensibles: solo los ve un admin, se borran
+-- solos pasados FRAUDSHIELD_DIAS_EVIDENCIA días (30 por defecto) y se pueden
+-- apagar con FRAUDSHIELD_GUARDAR_EVIDENCIA=0 (ver shared/evidencia.py).
+IF NOT EXISTS (SELECT * FROM sysobjects WHERE name='EvidenciaIntentos' AND xtype='U')
+CREATE TABLE EvidenciaIntentos (
+    Id INT PRIMARY KEY IDENTITY(1,1),
+    UsuarioId INT NOT NULL,                  -- a qué cuenta se intentaba entrar
+    Origen NVARCHAR(20) NOT NULL,            -- 'verificacion' o 'transferencia'
+    Similitud FLOAT NULL,                    -- similitud medida contra el perfil de esa cuenta
+    EsReal BIT NULL,                         -- 0 = el anti-spoofing sospecha de foto/pantalla/máscara
+    Foto VARBINARY(MAX) NOT NULL,            -- la imagen JPEG tal como llegó
+    Fecha DATETIME DEFAULT GETDATE(),
+    CONSTRAINT FK_Evidencia_Usuario FOREIGN KEY (UsuarioId) REFERENCES Usuarios(Id)
+);
+GO
+
+IF NOT EXISTS (
+    SELECT * FROM sys.indexes
+    WHERE name = 'IX_EvidenciaIntentos_Fecha' AND object_id = OBJECT_ID('EvidenciaIntentos')
+)
+CREATE INDEX IX_EvidenciaIntentos_Fecha ON EvidenciaIntentos (Fecha);
+GO
+
 -- API Keys: para que sistemas externos (de un banco o institución
 -- afiliada) llamen a ciertos endpoints de FraudShield sin pasar por el
 -- login de usuario normal — pensado para integraciones sistema-a-sistema.
@@ -124,6 +149,17 @@ CREATE TABLE ApiKeys (
     FechaCreacion DATETIME DEFAULT GETDATE(),
     UltimoUso DATETIME NULL
 );
+GO
+
+-- Migración: si ApiKeys se creó antes de que existiera Empresas, la
+-- tabla no tiene EmpresaId (el CREATE TABLE de arriba se salta porque la
+-- tabla ya existe). Sin esta columna fallan auth.py y /admin/api-keys con
+-- "Invalid column name 'EmpresaId'".
+IF NOT EXISTS (
+    SELECT * FROM sys.columns
+    WHERE object_id = OBJECT_ID('ApiKeys') AND name = 'EmpresaId'
+)
+ALTER TABLE ApiKeys ADD EmpresaId INT NULL REFERENCES Empresas(EmpresaId);
 GO
 
 IF NOT EXISTS (

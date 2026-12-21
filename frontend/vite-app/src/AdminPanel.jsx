@@ -9,6 +9,7 @@ import AdminUsuarios from "./AdminUsuarios";
 import AdminEmpresas from "./AdminEmpresas";
 import AdminRevision from "./AdminRevision";
 import AdminApiKeys from "./AdminApiKeys";
+import AdminEvidencia from "./AdminEvidencia";
 import Registro from "./Registro";
 import { adminListarEmpresas } from "../api";
 
@@ -18,6 +19,7 @@ const TABS = [
   { id: "registrar", label: "Registrar usuario" },
   { id: "revision", label: "Revisar verificaciones" },
   { id: "apikeys", label: "API Keys" },
+  { id: "evidencia", label: "Intentos rechazados" },
 ];
 
 export default function AdminPanel() {
@@ -72,6 +74,7 @@ export default function AdminPanel() {
       )}
       {tab === "revision" && <AdminRevision />}
       {tab === "apikeys" && <AdminApiKeys />}
+      {tab === "evidencia" && <AdminEvidencia />}
     </div>
   );
 }

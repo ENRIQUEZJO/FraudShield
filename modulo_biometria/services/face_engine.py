@@ -46,9 +46,12 @@ def get_encoding(frame):
                 enforce_detection=True,
             )
             if not resultados:
-                continue
-            if detector != DETECTORES[0]:
-                print(f"[face_engine] Rostro detectado con el detector de respaldo '{detector}'")
+                 continue
+            # Solo se acepta una persona por captura biométrica.
+            if len(resultados) != 1:
+                 print("[face_engine] Imagen rechazada: debe contener exactamente un rostro")
+                 return None
+            print(f"[face_engine] Rostro detectado con el detector de respaldo '{detector}'")
             return np.array(resultados[0]["embedding"], dtype=np.float64)
         except Exception as e:
             ultimo_error = e
