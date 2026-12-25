@@ -31,7 +31,13 @@ from modulo_biometria.services.face_engine import (
     UMBRAL_SIMILITUD,           # a partir de qué similitud se considera "la misma persona"
 )
 from modulo_biometria.services.security import hashear_password, verificar_password, generar_api_key, hashear_api_key
-from modulo_biometria.auth import crear_token, obtener_usuario_actual, requerir_admin, verificar_token
+from modulo_biometria.auth import (
+    crear_token,
+    obtener_usuario_actual,
+    requerir_admin,
+    requerir_admin_o_admin_empresa,
+    verificar_token,
+)
 from modulo_biometria.models.schemas import (
     FrameData, RegistroUsuario, LoginRequest, AccionarRequest,
     EmpresaCreate, CambiarEmpresaRequest, ApiKeyCreate, ApiKeyCambiarLimite,
@@ -290,18 +296,106 @@ async def register(request: Request, user: RegistroUsuario):
 
         encodings_por_gesto[foto.gesto] = encoding
 
-    # Solo un ADMIN con sesión iniciada puede asignar una empresa al crear la
-    # cuenta (así lo hace el panel de administración, enviando su token). Este
-    # endpoint es público: si cualquiera pudiera mandar un empresa_id, podría
-    # asignarse a la empresa que quisiera. Para un registro anónimo, el
-    # empresa_id que llegue se ignora (la cuenta queda sin empresa).
+    # ==========================================
+    # VALIDACIÓN DE ROL Y EMPRESA
+    # ==========================================
+
     empresa_id = None
-    if user.empresa_id is not None:
-        autorizacion = request.headers.get("Authorization", "")
-        if autorizacion.lower().startswith("bearer "):
-            datos_token = verificar_token(autorizacion[7:].strip())
-            if datos_token and datos_token.get("rol") == "admin":
-                empresa_id = user.empresa_id
+    rol_nuevo = "user"
+
+    autorizacion = request.headers.get("Authorization", "")
+
+    if autorizacion.lower().startswith("bearer "):
+
+        token = autorizacion[7:].strip()
+        datos_token = verificar_token(token)
+
+        if not datos_token:
+            raise HTTPException(
+                status_code=401,
+                detail="Token inválido o expirado",
+            )
+
+        user_id_admin = datos_token.get("user_id")
+
+        with obtener_conexion() as (conn, cursor):
+            cursor.execute(
+                """
+                SELECT Rol, EmpresaId
+                FROM Usuarios
+                WHERE Id = ? AND Activo = 1
+                """,
+                (user_id_admin,),
+            )
+
+            administrador = cursor.fetchone()
+
+        if not administrador:
+            raise HTTPException(
+                status_code=401,
+                detail="Usuario autenticado no encontrado",
+            )
+
+        rol_admin = administrador[0] or "user"
+        empresa_admin = administrador[1]
+
+        # ADMINISTRADOR GENERAL
+        if rol_admin == "admin":
+
+            # El administrador general puede crear usuarios normales
+            # o administradores de empresa.
+            if user.rol not in ("user", "admin", "admin_empresa"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Rol de usuario no permitido",
+                )
+
+            rol_nuevo = user.rol
+            empresa_id = None if rol_nuevo == "admin" else user.empresa_id
+
+            # Un administrador de empresa siempre debe pertenecer
+            # a una empresa.
+            if rol_nuevo == "admin_empresa" and empresa_id is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Debes asignar una empresa al administrador",
+                )
+
+        # ADMINISTRADOR DE EMPRESA
+        elif rol_admin == "admin_empresa":
+
+            if not empresa_admin:
+                raise HTTPException(
+                    status_code=403,
+                    detail="No tienes una empresa asignada",
+                )
+
+            # Nunca puede crear otro administrador.
+            rol_nuevo = "user"
+
+            # La empresa se obtiene de su propia cuenta.
+            # No se confía en la empresa enviada por el navegador.
+            empresa_id = empresa_admin
+
+            if (
+                user.empresa_id is not None
+                and user.empresa_id != empresa_admin
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="No puedes registrar usuarios en otra empresa",
+                )
+
+        else:
+            raise HTTPException(
+                status_code=403,
+                detail="No tienes permisos para crear usuarios desde el panel",
+            )
+
+    else:
+        # Registro público: nunca permite elegir empresa ni rol.
+        empresa_id = None
+        rol_nuevo = "user"
 
     password_hash = hashear_password(user.password)  # nunca se guarda la contraseña en texto plano
 
@@ -312,11 +406,11 @@ async def register(request: Request, user: RegistroUsuario):
             # guardar sus fotos faciales asociadas.
             cursor.execute(
                 """
-                INSERT INTO Usuarios (Nombre, Email, Password, Documento, EmpresaId)
+                INSERT INTO Usuarios (Nombre, Email, Password, Documento, EmpresaId, Rol)
                 OUTPUT INSERTED.Id
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (user.nombre, user.email, password_hash, user.documento, empresa_id),
+                (user.nombre, user.email, password_hash, user.documento, empresa_id, rol_nuevo),
             )
             usuario_id = cursor.fetchone()[0]
 
@@ -382,7 +476,7 @@ async def login(request: Request, data: LoginRequest):
                 """
                 SELECT Id, Nombre, Password, Rol
                 FROM Usuarios
-                WHERE Email = ?
+                WHERE Email = ? AND Activo = 1
                 """,
                 (email,),
             )
@@ -482,6 +576,12 @@ async def verificar(request: Request, data: FrameData, usuario=Depends(obtener_u
             status_code=403,
             detail="No puedes verificar la identidad de otro usuario"
         )
+    if intentos_fallidos.esta_bloqueado(data.user_id):
+        raise HTTPException(
+            status_code=429,
+            detail="Demasiados intentos fallidos. Espera 15 minutos.",
+        )
+
     try:
         frame = decode_image(data.frame)
         if frame is None:
@@ -668,27 +768,57 @@ async def admin_accionar(data: AccionarRequest, usuario=Depends(requerir_admin))
 # ADMIN — USUARIOS Y EMPRESAS
 # ==========================================
 
+
+# ==========================================
+# ADMIN — EVIDENCIAS POR INSTITUCIÓN
+# ==========================================
+
 @router.get("/admin/evidencia")
-async def admin_evidencia(limite: int = 50, usuario=Depends(requerir_admin)):
-    """Lista (sin las fotos) los intentos rechazados que dejaron evidencia,
-    del más reciente al más antiguo. Las fotos se piden una por una con
-    /admin/evidencia/{id}/foto, para no mandar megabytes en cada listado."""
+async def admin_evidencia(
+    limite: int = 50,
+    usuario=Depends(requerir_admin_o_admin_empresa)
+):
+    """
+    Admin general: consulta todas las evidencias.
+    Admin empresa: consulta solo evidencias de su institución.
+    """
     if not DB_DISPONIBLE:
-        return {"error": "Sin conexión DB"}
+        raise HTTPException(status_code=503, detail="Sin conexión DB")
+
     limite = max(1, min(limite, 200))
-    evidencia.purgar_si_toca()  # aprovecha para limpiar las que ya vencieron
+    evidencia.purgar_si_toca()
+
     try:
         with obtener_conexion() as (conn, cursor):
-            cursor.execute(
-                """
-                SELECT TOP (?) E.Id, E.UsuarioId, U.Nombre, E.Origen, E.Similitud, E.EsReal, E.Fecha
-                FROM EvidenciaIntentos E
-                LEFT JOIN Usuarios U ON U.Id = E.UsuarioId
-                ORDER BY E.Fecha DESC
-                """,
-                (limite,),
-            )
+
+            if usuario["rol"] == "admin":
+                cursor.execute(
+                    """
+                    SELECT TOP (?) 
+                        E.Id, E.UsuarioId, U.Nombre,
+                        E.Origen, E.Similitud, E.EsReal, E.Fecha
+                    FROM EvidenciaIntentos E
+                    LEFT JOIN Usuarios U ON U.Id = E.UsuarioId
+                    ORDER BY E.Fecha DESC
+                    """,
+                    (limite,)
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT TOP (?)
+                        E.Id, E.UsuarioId, U.Nombre,
+                        E.Origen, E.Similitud, E.EsReal, E.Fecha
+                    FROM EvidenciaIntentos E
+                    INNER JOIN Usuarios U ON U.Id = E.UsuarioId
+                    WHERE U.EmpresaId = ?
+                    ORDER BY E.Fecha DESC
+                    """,
+                    (limite, usuario["empresa_id"])
+                )
+
             filas = cursor.fetchall()
+
         return {
             "diasRetencion": evidencia.DIAS_RETENCION,
             "intentos": [
@@ -704,73 +834,189 @@ async def admin_evidencia(limite: int = 50, usuario=Depends(requerir_admin)):
                 for f in filas
             ],
         }
-    except Exception as e:
-        return {"error": str(e)}
+
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo consultar la evidencia"
+        )
 
 
 @router.get("/admin/evidencia/{evidencia_id}/foto")
-async def admin_evidencia_foto(evidencia_id: int, usuario=Depends(requerir_admin)):
-    """Devuelve la imagen de UNA evidencia. Exige token de admin (por eso el
-    frontend la pide con fetch y no con un <img src> directo)."""
+async def admin_evidencia_foto(
+    evidencia_id: int,
+    usuario=Depends(requerir_admin_o_admin_empresa)
+):
+    """
+    Devuelve una fotografía únicamente si el administrador
+    tiene autorización para consultar esa evidencia.
+    """
     if not DB_DISPONIBLE:
         raise HTTPException(status_code=503, detail="Sin conexión DB")
+
     try:
         with obtener_conexion() as (conn, cursor):
-            cursor.execute("SELECT Foto FROM EvidenciaIntentos WHERE Id = ?", (evidencia_id,))
+
+            if usuario["rol"] == "admin":
+                cursor.execute(
+                    """
+                    SELECT Foto
+                    FROM EvidenciaIntentos
+                    WHERE Id = ?
+                    """,
+                    (evidencia_id,)
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT E.Foto
+                    FROM EvidenciaIntentos E
+                    INNER JOIN Usuarios U ON U.Id = E.UsuarioId
+                    WHERE E.Id = ?
+                      AND U.EmpresaId = ?
+                    """,
+                    (evidencia_id, usuario["empresa_id"])
+                )
+
             fila = cursor.fetchone()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo consultar la fotografía"
+        )
+
     if not fila:
-        raise HTTPException(status_code=404, detail="Evidencia no encontrada")
+        raise HTTPException(
+            status_code=404,
+            detail="Evidencia no encontrada"
+        )
+
     return Response(
         content=bytes(fila[0]),
         media_type="image/jpeg",
-        headers={"Cache-Control": "no-store"},  # que el navegador no la guarde en caché
+        headers={"Cache-Control": "no-store"}
     )
 
 
 @router.delete("/admin/evidencia/{evidencia_id}")
-async def admin_evidencia_borrar(evidencia_id: int, usuario=Depends(requerir_admin)):
-    """Borra a mano una evidencia (por ejemplo, la de un usuario legítimo
-    que falló por mala luz, o si alguien pide que se elimine su foto)."""
+async def admin_evidencia_borrar(
+    evidencia_id: int,
+    usuario=Depends(requerir_admin_o_admin_empresa)
+):
+    """
+    Admin general: puede borrar cualquier evidencia.
+    Admin empresa: solo puede borrar evidencias de su institución.
+    """
     if not DB_DISPONIBLE:
         raise HTTPException(status_code=503, detail="Sin conexión DB")
+
     try:
         with obtener_conexion() as (conn, cursor):
-            cursor.execute("DELETE FROM EvidenciaIntentos WHERE Id = ?", (evidencia_id,))
+
+            if usuario["rol"] == "admin":
+                cursor.execute(
+                    """
+                    DELETE FROM EvidenciaIntentos
+                    WHERE Id = ?
+                    """,
+                    (evidencia_id,)
+                )
+            else:
+                cursor.execute(
+                    """
+                    DELETE E
+                    FROM EvidenciaIntentos E
+                    WHERE E.Id = ?
+                      AND EXISTS (
+                          SELECT 1
+                          FROM Usuarios U
+                          WHERE U.Id = E.UsuarioId
+                            AND U.EmpresaId = ?
+                      )
+                    """,
+                    (evidencia_id, usuario["empresa_id"])
+                )
+
             borradas = cursor.rowcount
             conn.commit()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    if not borradas:
-        raise HTTPException(status_code=404, detail="Evidencia no encontrada")
-    return {"success": True}
+
+        if not borradas:
+            raise HTTPException(
+                status_code=404,
+                detail="Evidencia no encontrada"
+            )
+
+        return {"success": True}
+
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo borrar la evidencia"
+        )
+
 
 
 @router.get("/admin/usuarios")
-async def admin_listar_usuarios(usuario=Depends(requerir_admin)):
-    """Lista todos los usuarios registrados, con su empresa (si tiene) y
-    cuántos ángulos faciales tiene guardados — útil para ver de un
-    vistazo si un usuario completó bien su registro biométrico."""
+async def admin_listar_usuarios(
+    usuario=Depends(requerir_admin_o_admin_empresa),
+):
+    """
+    Admin general: consulta todos los usuarios.
+    Admin de empresa: consulta únicamente los de su empresa.
+    """
+
     if not DB_DISPONIBLE:
-        return {"error": "Sin conexión DB"}
+        raise HTTPException(
+            status_code=503,
+            detail="Sin conexión a la base de datos",
+        )
+
     try:
         with obtener_conexion() as (conn, cursor):
-            # Subconsulta (SELECT COUNT(*)...) dentro del SELECT principal:
-            # por cada usuario, cuenta cuántas filas tiene en PerfilesFaciales
-            # sin necesidad de una consulta aparte por cada uno.
-            cursor.execute(
-                """
+
+            consulta = """
                 SELECT
-                    U.Id, U.Nombre, U.Email, U.Documento, U.Rol, U.FechaRegistro,
-                    U.EmpresaId, E.Nombre AS EmpresaNombre,
-                    (SELECT COUNT(*) FROM PerfilesFaciales PF WHERE PF.UsuarioId = U.Id) AS AngulosGuardados
+                    U.Id,
+                    U.Nombre,
+                    U.Email,
+                    U.Documento,
+                    U.Rol,
+                    U.FechaRegistro,
+                    U.EmpresaId,
+                    E.Nombre AS EmpresaNombre,
+                    (
+                        SELECT COUNT(*)
+                        FROM PerfilesFaciales PF
+                        WHERE PF.UsuarioId = U.Id
+                    ) AS AngulosGuardados
                 FROM Usuarios U
-                LEFT JOIN Empresas E ON E.EmpresaId = U.EmpresaId
-                ORDER BY U.FechaRegistro DESC
+                LEFT JOIN Empresas E
+                    ON E.EmpresaId = U.EmpresaId
+            """
+
+            if usuario["rol"] == "admin_empresa":
+                consulta += """
+                    WHERE U.EmpresaId = ?
+                    ORDER BY U.FechaRegistro DESC
                 """
-            )
+
+                cursor.execute(
+                    consulta,
+                    (usuario["empresa_id"],),
+                )
+
+            else:
+                consulta += """
+                    ORDER BY U.FechaRegistro DESC
+                """
+
+                cursor.execute(consulta)
+
             rows = cursor.fetchall()
+
             return [
                 {
                     "id": r[0],
@@ -785,8 +1031,22 @@ async def admin_listar_usuarios(usuario=Depends(requerir_admin)):
                 }
                 for r in rows
             ]
-    except Exception as e:
-        return {"error": str(e)}
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo obtener la lista de usuarios",
+        )
+
+
+@router.post("/admin/usuarios/{user_id}/desbloquear")
+async def admin_desbloquear_usuario(user_id: int, usuario=Depends(requerir_admin)):
+    """Quita el bloqueo por intentos faciales fallidos de un usuario."""
+    intentos_fallidos.limpiar(user_id)
+    return {"status": "ok"}
 
 
 @router.get("/admin/empresas")

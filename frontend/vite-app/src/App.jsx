@@ -12,11 +12,11 @@ import { cerrarSesion as cerrarSesionApi } from "../api";
 import "./styles.css";
 
 export default function App() {
-  // Al cargar la página, se revisa si ya había una sesión guardada en
-  // localStorage (de una visita anterior) — así el usuario no tiene que
-  // volver a loguearse cada vez que recarga la página.
+  // La sesión se mantiene al recargar, pero al abrir la app en una
+  // pestaña nueva se pide login (sessionStorage es propio de cada pestaña).
   const [autenticado, setAutenticado] = useState(
-    !!localStorage.getItem("access_token")
+    !!localStorage.getItem("access_token") &&
+      sessionStorage.getItem("sesion_activa") === "1"
   );
   const [pantallaAuth, setPantallaAuth] = useState("login"); // "login" | "registro" — cuál de las dos mostrar cuando NO hay sesión
   const [mensajeAuth, setMensajeAuth] = useState("");         // mensaje de confirmación (ej. "cuenta creada con éxito") para mostrar en el login
@@ -25,10 +25,14 @@ export default function App() {
   // Se relee de localStorage en cada render — así, apenas cambie el rol
   // (por ejemplo, justo después de loguearse), el menú "Administración"
   // aparece o desaparece sin necesidad de lógica extra.
-  const esAdmin = localStorage.getItem("rol") === "admin";
+  const rolActual = localStorage.getItem("rol");
+  const esAdmin = rolActual === "admin";
+  const esAdminEmpresa = rolActual === "admin_empresa";
+  const puedeAdministrar = esAdmin || esAdminEmpresa;
 
   const manejarLogout = () => {
     cerrarSesionApi();           // borra la sesión de localStorage
+    sessionStorage.removeItem("sesion_activa");
     setAutenticado(false);       // esto hace que se vuelva a mostrar el Login
     setPantallaAuth("login");
     setVista("verificacion");    // resetea a la pantalla por defecto para la próxima sesión
@@ -53,7 +57,10 @@ export default function App() {
     }
     return (
       <Login
-        onLoginOk={() => setAutenticado(true)}
+        onLoginOk={() => {
+          sessionStorage.setItem("sesion_activa", "1");
+          setAutenticado(true);
+        }}
         onIrARegistro={() => {
           setMensajeAuth("");  // limpia cualquier mensaje viejo antes de ir a la pantalla de registro
           setPantallaAuth("registro");
@@ -93,7 +100,7 @@ export default function App() {
         </div>
 
         {/* Este ítem del menú solo aparece si el usuario logueado tiene rol admin */}
-        {esAdmin && (
+        {puedeAdministrar && (
           <div
             className={`menu-item ${vista === "admin" ? "menu-item-activo" : ""}`}
             onClick={() => setVista("admin")}
@@ -135,12 +142,12 @@ export default function App() {
 
         {vista === "dashboard" && <Dashboard />}
 
-        {/* Doble chequeo de esAdmin aquí también (además del menú) —
+        {/* Doble chequeo de puedeAdministrar aquí también (además del menú) —
             así, aunque alguien manipule el estado "vista" a mano desde
             la consola del navegador, igual no ve el panel sin ser admin
             (aunque la protección REAL está en el backend, con
             requerir_admin — esto es solo para la experiencia visual). */}
-        {vista === "admin" && esAdmin && <AdminPanel />}
+        {vista === "admin" && puedeAdministrar && <AdminPanel rol={rolActual} />}
       </div>
     </div>
   );

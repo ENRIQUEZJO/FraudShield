@@ -27,6 +27,7 @@ class RegistroUsuario(BaseModel):
     documento: str
     fotos: List[FotoAngulo]           # deben venir los 4 gestos (ver GESTOS_REQUERIDOS en router.py)
     empresa_id: Optional[int] = None  # opcional — a qué empresa/grupo pertenece (panel de admin)
+    rol: str = "user"
 
 
 class LoginRequest(BaseModel):

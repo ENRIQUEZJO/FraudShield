@@ -30,13 +30,14 @@ const PASOS_GESTOS = [
  * empresas: lista [{ empresaId, nombre }] para el selector (solo se usa
  * si modoAdmin es true).
  */
-export default function Registro({ onRegistroOk, onVolverLogin, modoAdmin = false, empresas = [] }) {
+export default function Registro({ onRegistroOk, onVolverLogin, modoAdmin = false, empresas = [], rolAdmin = "admin", }) {
   const videoRef = useRef(null);
   const [nombre, setNombre] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [documento, setDocumento] = useState("");
   const [empresaId, setEmpresaId] = useState("");
+  const [rolNuevo, setRolNuevo] = useState("user");
   const [fotos, setFotos] = useState({}); // { centro: "data:...", izquierda: "data:...", ... } — se va llenando conforme se capturan
   const [pasoActual, setPasoActual] = useState(0);  // índice dentro de PASOS_GESTOS del gesto que se está pidiendo ahora
   const [error, setError] = useState("");
@@ -112,8 +113,8 @@ export default function Registro({ onRegistroOk, onVolverLogin, modoAdmin = fals
     // Convierte el objeto { centro: "...", izquierda: "...", ... } en la
     // lista [{ gesto, frame }, ...] que espera el backend.
     const fotosPayload = PASOS_GESTOS.map((p) => ({ gesto: p.gesto, frame: fotos[p.gesto] }));
-    const empresaIdFinal = empresaId ? parseInt(empresaId, 10) : null;
-    const data = await registrar(nombre, email, password, documento, fotosPayload, empresaIdFinal);
+    const empresaIdFinal = empresaId && rolNuevo !== "admin" ? parseInt(empresaId, 10) : null;
+    const data = await registrar( nombre, email, password, documento, fotosPayload, empresaIdFinal, modoAdmin && rolAdmin === "admin" ? rolNuevo : "user");
     setCargando(false);
 
     if (data.status === "ok") {
@@ -147,20 +148,64 @@ export default function Registro({ onRegistroOk, onVolverLogin, modoAdmin = fals
       <label>Documento de identidad</label>
       <input type="text" value={documento} onChange={(e) => setDocumento(e.target.value)} required />
 
-      {/* El selector de empresa solo aparece cuando un admin está dando de alta a alguien */}
-      {modoAdmin && (
-        <>
-          <label>Empresa (opcional)</label>
-          <select value={empresaId} onChange={(e) => setEmpresaId(e.target.value)}>
-            <option value="">Sin empresa asignada</option>
-            {empresas.map((emp) => (
-              <option key={emp.empresaId} value={emp.empresaId}>
-                {emp.nombre}
-              </option>
-            ))}
-          </select>
-        </>
-      )}
+      {/* Solo el administrador general puede elegir la empresa */}
+{modoAdmin && rolAdmin === "admin" && (
+  <>
+    <label>Empresa</label>
+
+    <select
+      value={empresaId}
+      onChange={(e) => setEmpresaId(e.target.value)}
+      required={rolNuevo === "admin_empresa"}
+    >
+      <option value="">Sin empresa asignada</option>
+
+      {empresas.map((emp) => (
+        <option
+          key={emp.empresaId}
+          value={emp.empresaId}
+        >
+          {emp.nombre}
+        </option>
+      ))}
+    </select>
+
+    <label>Tipo de usuario</label>
+
+    <select
+      value={rolNuevo}
+      onChange={(e) => setRolNuevo(e.target.value)}
+    >
+      <option value="user">Usuario normal</option>
+      <option value="admin">Administrador general (FraudShield)</option>
+      <option value="admin_empresa">
+        Administrador de empresa
+      </option>
+    </select>
+
+    {rolNuevo === "admin" && (
+      <p className="login-subtitle">
+        Atención: este usuario podrá ver y modificar todo el sistema.
+        No se le asigna empresa.
+      </p>
+    )}
+
+    {rolNuevo === "admin_empresa" && (
+      <p className="login-subtitle">
+        Este usuario podrá administrar los usuarios de la empresa
+        que selecciones, pero no podrá administrar otras empresas.
+      </p>
+    )}
+  </>
+)}
+
+{/* El administrador de empresa solo puede crear usuarios normales */}
+{modoAdmin && rolAdmin === "admin_empresa" && (
+  <p className="login-subtitle">
+    El nuevo usuario será asignado automáticamente a tu empresa.
+    No podrá recibir permisos de administrador.
+  </p>
+)}
 
       <label>Foto para verificación facial ({Object.keys(fotos).length}/{PASOS_GESTOS.length})</label>
 

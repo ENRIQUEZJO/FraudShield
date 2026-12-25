@@ -18,6 +18,7 @@ const FORM_INICIAL = {
 const DEBOUNCE_AUTO_ENVIO_MS = 900;  // cuánto esperar tras el último campo llenado, antes de auto-enviar (evita enviar a mitad de que el usuario sigue corrigiendo)
 
 export default function DashboardAntifraude() {
+  const esAdmin = localStorage.getItem("rol") === "admin";  // el historial es solo para admin
   const [data, setData] = useState([]);          // historial de evaluaciones, para la tabla de abajo
   const [form, setForm] = useState(FORM_INICIAL);
   const [enviando, setEnviando] = useState(false);
@@ -26,6 +27,7 @@ export default function DashboardAntifraude() {
   const debounceRef = useRef(null);         // ID del setTimeout pendiente, para poder cancelarlo
 
   const cargarHistorial = () => {
+    if (!esAdmin) return;
     historialAntifraude().then(setData);
   };
 
@@ -164,57 +166,61 @@ export default function DashboardAntifraude() {
         </button>
       </form>
 
-      {/* Resumen rápido con contadores calculados a partir del historial */}
-      <div className="resumen-fila">
-        <p><strong>Total evaluadas:</strong> {data.length}</p>
-        <p style={{ color: "#4ade80" }}>
-          <strong>Aprobadas:</strong> {data.filter((x) => x.status === "APROBADA").length}
-        </p>
-        <p style={{ color: "#f87171" }}>
-          <strong>Rechazadas:</strong> {data.filter((x) => x.status === "RECHAZADA").length}
-        </p>
-      </div>
+      {esAdmin && (
+        <>
+        {/* Resumen rápido con contadores calculados a partir del historial */}
+        <div className="resumen-fila">
+          <p><strong>Total evaluadas:</strong> {data.length}</p>
+          <p style={{ color: "#4ade80" }}>
+            <strong>Aprobadas:</strong> {data.filter((x) => x.status === "APROBADA").length}
+          </p>
+          <p style={{ color: "#f87171" }}>
+            <strong>Rechazadas:</strong> {data.filter((x) => x.status === "RECHAZADA").length}
+          </p>
+        </div>
 
-      {data.length === 0 ? (
-        <p className="dashboard-vacio">Sin transacciones evaluadas todavía.</p>
-      ) : (
-        <table width="100%">
-          <thead>
-            <tr>
-              <th>Cliente</th>
-              <th>Monto</th>
-              <th>Cuenta destino</th>
-              <th>Estado</th>
-              <th>Risk score</th>
-              <th>Ubicación</th>
-              <th>Fecha</th>
-            </tr>
-          </thead>
-          <tbody>
-            {data.map((v, i) => (
-              <tr key={i}>
-                <td>{v.cliente_id}</td>
-                <td>${v.monto}</td>
-                <td>{v.cuenta_destino}</td>
-                <td className={v.status === "APROBADA" ? "text-ok" : "text-bad"}>
-                  {v.status}
-                </td>
-                <td>{v.risk_score}</td>
-                <td>
-                  {/* mapa_url ya viene armado (o null) desde el backend — ver _url_mapa en router.py */}
-                  {v.mapa_url ? (
-                    <a href={v.mapa_url} target="_blank" rel="noreferrer" className="login-link">
-                      Ver mapa
-                    </a>
-                  ) : (
-                    "-"
-                  )}
-                </td>
-                <td>{v.fecha ? v.fecha.split(".")[0].replace("T", " ") : "-"}</td>
+        {data.length === 0 ? (
+          <p className="dashboard-vacio">Sin transacciones evaluadas todavía.</p>
+        ) : (
+          <table width="100%">
+            <thead>
+              <tr>
+                <th>Cliente</th>
+                <th>Monto</th>
+                <th>Cuenta destino</th>
+                <th>Estado</th>
+                <th>Risk score</th>
+                <th>Ubicación</th>
+                <th>Fecha</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {data.map((v, i) => (
+                <tr key={i}>
+                  <td>{v.cliente_id}</td>
+                  <td>${v.monto}</td>
+                  <td>{v.cuenta_destino}</td>
+                  <td className={v.status === "APROBADA" ? "text-ok" : "text-bad"}>
+                    {v.status}
+                  </td>
+                  <td>{v.risk_score}</td>
+                  <td>
+                    {/* mapa_url ya viene armado (o null) desde el backend — ver _url_mapa en router.py */}
+                    {v.mapa_url ? (
+                      <a href={v.mapa_url} target="_blank" rel="noreferrer" className="login-link">
+                        Ver mapa
+                      </a>
+                    ) : (
+                      "-"
+                    )}
+                  </td>
+                  <td>{v.fecha ? v.fecha.split(".")[0].replace("T", " ") : "-"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+        </>
       )}
     </div>
   );

@@ -8,6 +8,7 @@ import {
   adminListarApiKeys,
   adminCrearApiKey,
   adminRevocarApiKey,
+  adminActivarApiKey,
   adminCambiarLimiteApiKey,
   adminListarEmpresas,
 } from "../api";
@@ -72,6 +73,13 @@ export default function AdminApiKeys() {
 
   const revocar = async (id) => {
     await adminRevocarApiKey(id);
+    cargar();
+  };
+
+  const activar = async (id) => {
+    if (!window.confirm("¿Reactivar esta key? Si se filtró, es mejor crear una nueva.")) return;
+    const res = await adminActivarApiKey(id);
+    if (res.status !== "ok") setError(res.message || "No se pudo activar la API key");
     cargar();
   };
 
@@ -197,6 +205,15 @@ export default function AdminApiKeys() {
                 <td>{k.fechaCreacion ? k.fechaCreacion.split(".")[0].replace("T", " ") : "-"}</td>
                 <td>{k.ultimoUso ? k.ultimoUso.split(".")[0].replace("T", " ") : "Nunca usada"}</td>
                 <td>
+                  {!k.activa && (
+                    <button
+                      className="button"
+                      style={{ padding: "6px 12px", fontSize: 13 }}
+                      onClick={() => activar(k.id)}
+                    >
+                      Activar
+                    </button>
+                  )}
                   {k.activa && (
                     <button
                       className="button button-danger"

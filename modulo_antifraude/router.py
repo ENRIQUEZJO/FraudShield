@@ -19,7 +19,7 @@ from shared.rate_limiting import limiter, limite_dinamico
 # El endpoint de evaluación de riesgo (/evaluar) es exactamente el tipo
 # de endpoint que un sistema externo de un banco afiliado necesitaría
 # llamar directamente, sin pasar por el login de un usuario humano.
-from modulo_biometria.auth import obtener_usuario_actual, obtener_usuario_o_api_key
+from modulo_biometria.auth import requerir_admin, obtener_usuario_o_api_key
 
 router = APIRouter(tags=["antifraude"])
 
@@ -243,8 +243,8 @@ def evaluar_transferencia(request: Request, data: TransferenciaRequest, cliente=
 
 
 @router.get("/historial")
-def historial(cliente_id: int | None = None, limit: int = 50, usuario=Depends(obtener_usuario_actual)):
-    """Historial de evaluaciones para alimentar el dashboard.
+def historial(cliente_id: int | None = None, limit: int = 50, usuario=Depends(requerir_admin)):
+    """Historial de evaluaciones para alimentar el dashboard. Solo admin.
     Lee de SQL Server si hay conexión; si no, usa el respaldo en memoria."""
     if DB_DISPONIBLE:
         try:

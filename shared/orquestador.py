@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, field_validator, model_validator
 from modulo_biometria.auth import obtener_usuario_actual, obtener_usuario_o_api_key
 from shared.rate_limiting import limiter, limite_dinamico
 from modulo_biometria.services.face_engine import (
@@ -58,7 +58,7 @@ class TransferenciaCompletaRequest(BaseModel):
     user_id: int
 
     # Cliente real del módulo antifraude
-    cliente_id: int
+    cliente_id: Optional[int] = None  # si no llega, se busca solo
 
     # Datos de la transferencia
     monto: float
@@ -92,33 +92,57 @@ class TransferenciaCompletaRequest(BaseModel):
 
         return self
 
-def _usuario_pertenece_empresa(user_id: int, empresa_id: int) -> bool:
-    """
-    Comprueba que el usuario biométrico pertenezca a la empresa
-    asociada a la API key que está realizando la operación.
-    """
-    if not DB_DISPONIBLE or not empresa_id:
-        return False
-
-    try:
-        with obtener_conexion() as (conn, cursor):
-            cursor.execute(
-                """
-                SELECT 1
-                FROM Usuarios
-                WHERE Id = ? AND EmpresaId = ?
-                """,
-                (user_id, empresa_id),
-            )
-            return cursor.fetchone() is not None
-
-    except Exception as e:
-        print(f"[SEGURIDAD] No se pudo comprobar la empresa: {e}")
-        return False
-
 def _url_mapa(lat, lon):
     """Arma un link de Google Maps a partir de lat/lon, o None si falta alguno de los dos."""
     return f"https://www.google.com/maps?q={lat},{lon}" if lat is not None and lon is not None else None
+
+
+def _cliente_del_usuario(user_id: int, autenticacion: dict) -> int:
+    """Devuelve el ClienteId del usuario; si aún no tiene, lo crea."""
+    if not DB_DISPONIBLE:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible")
+
+    with obtener_conexion() as (conn, cursor):
+        cursor.execute("SELECT Nombre, EmpresaId FROM Usuarios WHERE Id = ?", (user_id,))
+        usuario = cursor.fetchone()
+
+        # Solo el propio usuario, un admin o la API key de su empresa.
+        permitido = (
+            autenticacion.get("rol") == "admin"
+            or (autenticacion.get("tipo") == "usuario" and autenticacion.get("user_id") == user_id)
+            or (
+                autenticacion.get("tipo") == "api_key"
+                and usuario is not None
+                and usuario[1] is not None
+                and autenticacion.get("empresa_id") == usuario[1]
+            )
+        )
+        if not permitido:
+            raise HTTPException(status_code=403, detail="Usuario no autorizado")
+        if usuario is None:
+            raise HTTPException(status_code=404, detail="Usuario no encontrado")
+
+        cursor.execute(
+            "SELECT TOP (1) ClienteId FROM Clientes WHERE UsuarioId = ? ORDER BY ClienteId",
+            (user_id,),
+        )
+        fila = cursor.fetchone()
+        if fila:
+            return fila[0]
+
+        if usuario[1] is None:
+            raise HTTPException(
+                status_code=403,
+                detail="Tu cuenta no tiene empresa asignada. Pide a un administrador que te asigne una.",
+            )
+
+        cursor.execute(
+            "INSERT INTO Clientes (Nombre, EmpresaId, UsuarioId) OUTPUT INSERTED.ClienteId VALUES (?, ?, ?)",
+            (usuario[0] or "Sin nombre", usuario[1], user_id),
+        )
+        nuevo_id = cursor.fetchone()[0]
+        conn.commit()
+        return nuevo_id
 
 
 def validar_cliente_biometrico(cliente_id: int, user_id: int, autenticacion: dict):
@@ -257,31 +281,6 @@ def _combinar_veredictos(identidad: dict, riesgo: dict) -> dict:
     return {"veredicto": veredicto, "motivo_principal": motivo_principal}
 
 
-def _guardar_en_db(user_id: int, data: TransferenciaCompletaRequest, resultado_final: dict) -> bool:
-    """Intenta persistir el veredicto en SQL Server. Devuelve True/False
-    según si tuvo éxito, para poder usar el respaldo en memoria."""
-    if not DB_DISPONIBLE:
-        return False
-    try:
-        with obtener_conexion() as (conn, cursor):
-            cursor.execute(
-                """
-                INSERT INTO VerificacionesTransferencia
-                (UsuarioId, Monto, CuentaDestino, Veredicto, MotivoPrincipal, Latitud, Longitud)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (user_id, data.monto, data.cuenta_destino,
-                 resultado_final["veredicto"], resultado_final["motivo_principal"],
-                 data.latitud, data.longitud),
-            )
-            conn.commit()
-        return True
-    except Exception as e:
-        # El "with obtener_conexion()" ya hace rollback automático si algo falla.
-        print(f"[shared/orquestador] No se pudo persistir en SQL Server: {e}")
-        return False
-
-
 @router.post("/procesar")
 @limiter.limit(limite_dinamico)  # el flujo más "pesado" (foto + IA + riesgo) — cuota por institución/usuario
 async def procesar_transferencia(
@@ -296,64 +295,34 @@ async def procesar_transferencia(
     de FraudShield) O por API key (un banco/institución integrado
     llamando desde su propio backend — ver docs/GUIA_INTEGRACION.md)."""
 
-    # Control de acceso — depende de QUIÉN está llamando:
-    # - Un USUARIO humano (JWT) solo puede procesar transferencias de
-    #   SÍ MISMO (o ser admin) — sin esto, cualquier usuario logueado
-    #   podría mandar el user_id de otra persona junto con su propia
-    #   foto, intentando procesar una transferencia atribuida a otra cuenta.
-    # - Una API KEY (integración institucional servidor-a-servidor) NO
-    #   se restringe contra un user_id específico — una sola
-    #   integración legítimamente actúa en nombre de miles de clientes
-    #   distintos de ese banco, así que no tendría sentido exigir que
-    #   coincida con "la identidad de la API key".
-    
-    tipo_cliente = cliente.get("tipo")
-    
-    # Caso 1: usuario autenticado mediante JWT.
-    if tipo_cliente == "usuario":
-        user_id_token = cliente.get("user_id")
-    rol = cliente.get("rol")
+    if data.cliente_id is None:
+        data.cliente_id = _cliente_del_usuario(data.user_id, cliente)
 
-    # Un usuario normal solo puede operar sobre su propia identidad.
-    if rol != "admin" and user_id_token != data.user_id:
-        raise HTTPException(
-            status_code=403,
-            detail="No puedes procesar transferencias de otro usuario"
-        )
-        
-    # Caso 2: integración autenticada mediante API key.
-    elif tipo_cliente == "api_key":
-        empresa_id = cliente.get("empresa_id")
+    # 1. ¿Quien llama puede operar sobre este cliente y este usuario?
+    #    Cubre usuario, admin y API key. Lanza 401/403/404/503 si no.
+    validar_cliente_biometrico(
+        cliente_id=data.cliente_id,
+        user_id=data.user_id,
+        autenticacion=cliente,
+    )
 
-    # Las API keys sin empresa asignada no pueden procesar transferencias.
-    if empresa_id is None:
+    # 2. ¿El usuario está bloqueado por intentos fallidos?
+    if intentos_fallidos.esta_bloqueado(data.user_id):
         raise HTTPException(
-            status_code=403,
-            detail="Esta API key no tiene una empresa autorizada"
+            status_code=429,
+            detail="Demasiados intentos fallidos. Espera 15 minutos.",
         )
 
-    # La empresa de la API key debe coincidir con la del usuario.
-    if not _usuario_pertenece_empresa(data.user_id, int(empresa_id)):
-        raise HTTPException(
-            status_code=403,
-            detail="La API key no está autorizada para operar con este usuario"
-        )
-    else:
-        raise HTTPException(
-        status_code=401,
-        detail="Tipo de autenticación no válido"
-        )
-        validar_cliente_biometrico(
-            cliente_id=data.cliente_id,
-            user_id=data.user_id,
-            autenticacion=cliente,
-        )
+    # 3. Verificar el rostro.
+    identidad = _verificar_identidad(data.frame, data.user_id)
 
     if identidad["resultado"] == "ERROR":
         raise HTTPException(status_code=400, detail=identidad["detalle"])
 
-    riesgo = None
-    if identidad["resultado"] != "FRAUDE":
+    if identidad["resultado"] == "APROBADO":
+        intentos_fallidos.limpiar(data.user_id)
+
+        # 4. Evaluar el riesgo, solo si el rostro pasó.
         try:
             riesgo = antifraude_pipeline.procesar_evaluacion({
                 "cliente_id": data.cliente_id,
@@ -364,23 +333,41 @@ async def procesar_transferencia(
                 "datos_copiados": data.datos_copiados,
             })
         except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Error en motor antifraude: {str(e)}")
+            print(f"[shared/orquestador] Error en motor antifraude: {e}")
+            raise HTTPException(status_code=500, detail="Error en el motor antifraude")
     else:
-        # Identidad ya rechazada: no se gasta cómputo evaluando la
-        # transacción — se marca directamente como no evaluada.
+        intentos_fallidos.registrar_fallo(data.user_id)
+        evidencia.guardar_intento(
+            data.user_id, data.frame, "transferencia",
+            identidad.get("similitud"),
+            None if "deepfake" not in identidad else not identidad["deepfake"],
+        )
         riesgo = {"status": "NO_EVALUADO", "alertar_usuario": True, "risk_score": None, "motivos": []}
 
-    combinado = _combinar_veredictos(identidad, riesgo)
-
+    # 5. Combinar, guardar y devolver.
     resultado_final = {
-        "veredicto": combinado["veredicto"],
-        "motivo_principal": combinado["motivo_principal"],
+        **_combinar_veredictos(identidad, riesgo),
         "identidad": identidad,
         "riesgo_transaccion": riesgo,
     }
 
-    # Intenta guardar en SQL Server; si no se puede, se usa el respaldo
-    # en memoria para que el historial del dashboard siga funcionando.
+    if not _guardar_en_db(data.user_id, data.cliente_id, data, resultado_final):
+        _historial_memoria.insert(0, {
+            "user_id": data.user_id,
+            "cliente_id": data.cliente_id,
+            "monto": data.monto,
+            "cuenta_destino": data.cuenta_destino,
+            "veredicto": resultado_final["veredicto"],
+            "motivo_principal": resultado_final["motivo_principal"],
+            "latitud": data.latitud,
+            "longitud": data.longitud,
+            "mapa_url": _url_mapa(data.latitud, data.longitud),
+            "fecha": datetime.now(timezone.utc).isoformat(),
+        })
+        del _historial_memoria[_MAX_HISTORIAL:]
+
+    return resultado_final
+
 
 def _guardar_en_db(
     user_id: int,
@@ -453,7 +440,7 @@ async def historial(usuario=Depends(obtener_usuario_actual), user_id: int | None
                 # El "{where}" se arma dinámicamente: con filtro de usuario o sin él.
                 query = """
                     SELECT TOP (?) UsuarioId, Monto, CuentaDestino, Veredicto,
-                           MotivoPrincipal, FechaRegistro, Latitud, Longitud
+                           MotivoPrincipal, FechaRegistro, Latitud, Longitud, ClienteId
                     FROM VerificacionesTransferencia
                     {where}
                     ORDER BY FechaRegistro DESC
@@ -472,6 +459,7 @@ async def historial(usuario=Depends(obtener_usuario_actual), user_id: int | None
                         "latitud": float(r[6]) if r[6] is not None else None,
                         "longitud": float(r[7]) if r[7] is not None else None,
                         "mapa_url": _url_mapa(r[6], r[7]),
+                        "cliente_id": r[8],
                     }
                     for r in rows
                 ]

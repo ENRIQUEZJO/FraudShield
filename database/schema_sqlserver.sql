@@ -316,3 +316,11 @@ IF NOT EXISTS (
 )
 ALTER TABLE VerificacionesTransferencia ADD Longitud DECIMAL(9, 6) NULL;
 GO
+GO
+
+IF NOT EXISTS (
+    SELECT * FROM sys.columns
+    WHERE object_id = OBJECT_ID('VerificacionesTransferencia') AND name = 'ClienteId'
+)
+ALTER TABLE VerificacionesTransferencia ADD ClienteId INT NULL;
+GO

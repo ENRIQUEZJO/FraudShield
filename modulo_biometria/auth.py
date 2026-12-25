@@ -56,29 +56,150 @@ def verificar_token(token: str):
 def obtener_usuario_actual(
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
 ):
-    """Dependencia de FastAPI: protege una ruta exigiendo un JWT válido.
-    Uso: async def mi_ruta(usuario = Depends(obtener_usuario_actual))
+    """
+    Valida el JWT y consulta el rol y la empresa actuales
+    directamente en SQL Server.
+
+    Esto evita confiar en permisos antiguos guardados en un token.
     """
     payload = verificar_token(credentials.credentials)
+
     if payload is None:
-        # Sin un token válido, se corta la petición aquí mismo con 401 —
-        # el código de la ruta protegida ni siquiera llega a ejecutarse.
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token inválido o expirado",
         )
-    return payload  # el contenido del token (user_id, rol) queda disponible en la ruta
 
+    user_id = payload.get("user_id")
+
+    if not user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token sin identificador de usuario",
+        )
+
+    if not DB_DISPONIBLE:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Base de datos no disponible",
+        )
+
+    try:
+        with obtener_conexion() as (conn, cursor):
+            cursor.execute(
+                """
+                SELECT Id, Rol, EmpresaId
+                FROM Usuarios
+                WHERE Id = ? AND Activo = 1
+                """,
+                (user_id,),
+            )
+
+            fila = cursor.fetchone()
+
+        if not fila:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="El usuario ya no existe",
+            )
+
+        return {
+            **payload,
+            "user_id": int(fila[0]),
+            "rol": fila[1] or "user",
+            "empresa_id": fila[2],
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="No se pudo validar el usuario",
+        )
 
 def requerir_admin(usuario=Depends(obtener_usuario_actual)):
-    """Dependencia adicional: exige además que el usuario tenga rol admin.
-    Primero corre obtener_usuario_actual (JWT válido), y luego revisa el rol."""
+    """Solo permite acceso al administrador general."""
+
     if usuario.get("rol") != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Requiere permisos de administrador",
+            detail="Requiere permisos de administrador general",
         )
+
     return usuario
+
+
+
+def requerir_admin_o_admin_empresa(usuario=Depends(obtener_usuario_actual)):
+    """
+    Permite entrar al administrador general y al administrador de empresa.
+    El rol y la empresa se consultan en SQL Server para no depender
+    únicamente de los datos guardados en el token.
+    """
+    if not DB_DISPONIBLE:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Base de datos no disponible"
+        )
+
+    user_id = usuario.get("user_id")
+
+    if not user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token sin identificador de usuario"
+        )
+
+    try:
+        with obtener_conexion() as (conn, cursor):
+            cursor.execute(
+                "SELECT Rol, EmpresaId FROM Usuarios WHERE Id = ?",
+                (user_id,)
+            )
+            fila = cursor.fetchone()
+
+        if not fila:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Usuario no encontrado"
+            )
+
+        rol_db, empresa_id = fila
+
+        if rol_db == "admin":
+            return {
+                **usuario,
+                "rol": "admin",
+                "empresa_id": empresa_id
+            }
+
+        if rol_db == "admin_empresa":
+            if empresa_id is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="El administrador no tiene una institución asignada"
+                )
+
+            return {
+                **usuario,
+                "rol": "admin_empresa",
+                "empresa_id": empresa_id
+            }
+
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No tienes permisos para consultar evidencias"
+        )
+
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="No se pudieron validar los permisos"
+        )
 
 
 def _validar_api_key_contra_db(api_key: str):
@@ -145,7 +266,7 @@ def obtener_usuario_o_api_key(
     if credentials is not None:
         payload = verificar_token(credentials.credentials)
         if payload is not None:
-            return {"tipo": "usuario", **payload}
+            return {"tipo": "usuario", **obtener_usuario_actual(credentials)}
 
     if api_key:
         datos = _validar_api_key_contra_db(api_key)

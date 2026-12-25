@@ -19,6 +19,7 @@ from slowapi.errors import RateLimitExceeded
 # Cada módulo expone su propio "router" (grupo de endpoints). Se importan
 # aquí para montarlos todos juntos en una sola app más abajo.
 from modulo_biometria.router import router as biometria_router
+from modulo_biometria.admin_usuarios import router as admin_usuarios_router
 from modulo_antifraude.router import router as antifraude_router
 from shared.orquestador import router as orquestador_router
 from shared.rate_limiting import limiter
@@ -93,6 +94,7 @@ app.add_middleware(
 # endpoint /login definido dentro de modulo_biometria/router.py queda
 # accesible como POST /api/v1/biometria/login.
 app.include_router(biometria_router, prefix="/api/v1/biometria")
+app.include_router(admin_usuarios_router, prefix="/api/v1/biometria")
 app.include_router(antifraude_router, prefix="/api/v1/transacciones")
 app.include_router(orquestador_router, prefix="/api/v1/transferencia")
 

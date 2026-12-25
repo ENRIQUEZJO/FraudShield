@@ -71,21 +71,42 @@ export const cerrarSesion = () => {
     localStorage.removeItem("email");
 };
 
-export const registrar = async (nombre, email, password, documento, fotos, empresaId = null) => {
-    // fotos: [{ gesto: "centro", frame: "data:image/jpeg;base64,..." }, ...]
+export const registrar = async (
+    nombre,
+    email,
+    password,
+    documento,
+    fotos,
+    empresaId = null,
+    rol = "user"
+) => {
     try {
         const res = await fetch(`${API_URL}/register`, {
             method: "POST",
-            // authHeaders() solo agrega el token si hay una sesión iniciada: así,
-            // cuando un ADMIN registra a alguien desde el panel, el backend sabe
-            // que puede asignarle una empresa (en un registro anónimo se ignora).
-            headers: { "Content-Type": "application/json", ...authHeaders() },
-            body: JSON.stringify({ nombre, email, password, documento, fotos, empresa_id: empresaId }),
+            headers: {
+                "Content-Type": "application/json",
+                ...authHeaders(),
+            },
+            body: JSON.stringify({
+                nombre,
+                email,
+                password,
+                documento,
+                fotos,
+                empresa_id: empresaId,
+                rol,
+            }),
         });
+
         return await res.json();
+
     } catch (error) {
         console.error(error);
-        return { status: "error", message: error.message };
+
+        return {
+            status: "error",
+            message: error.message,
+        };
     }
 };
 
@@ -290,6 +311,20 @@ export const adminCrearEmpresa = async (nombre) => {
     }
 };
 
+export const adminDesbloquearUsuario = async (userId) => {
+    try {
+        const res = await fetch(`${API_URL}/admin/usuarios/${userId}/desbloquear`, {
+            method: "POST",
+            headers: { ...authHeaders() },
+        });
+        if (!res.ok) throw new Error("No se pudo desbloquear al usuario");
+        return await res.json();
+    } catch (error) {
+        console.error(error);
+        return { status: "error", message: error.message };
+    }
+};
+
 export const adminAsignarEmpresa = async (userId, empresaId) => {
     try {
         const res = await fetch(`${API_URL}/admin/usuarios/empresa`, {
@@ -406,3 +441,27 @@ export const borrarEvidencia = async (id) => {
         return { success: false, error: error.message };
     }
 };
+// ─── Gestión de usuarios y reactivación de API keys ─────────────────────────
+async function peticionAdmin(ruta, method = "GET", body) {
+    try {
+        const res = await fetch(`${API_URL}/admin/${ruta}`, {
+            method,
+            headers: { "Content-Type": "application/json", ...authHeaders() },
+            body: body ? JSON.stringify(body) : undefined,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            const message = typeof data.detail === "string" ? data.detail : "No se pudo completar la acción";
+            return { status: "error", message };
+        }
+        return data;
+    } catch (error) {
+        return { status: "error", message: error.message };
+    }
+}
+
+export const adminEstadosUsuarios = () => peticionAdmin("usuarios-estado");
+export const adminEditarUsuario = (id, datos) => peticionAdmin(`usuarios/${id}`, "PUT", datos);
+export const adminCambiarEstadoUsuario = (id, activo) => peticionAdmin(`usuarios/${id}/estado`, "PUT", { activo });
+export const adminEliminarUsuario = (id, email) => peticionAdmin(`usuarios/${id}`, "DELETE", { email });
+export const adminActivarApiKey = (id) => peticionAdmin(`api-keys/${id}/activar`, "PUT");

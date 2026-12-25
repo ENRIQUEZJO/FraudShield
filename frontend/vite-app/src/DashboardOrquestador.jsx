@@ -1,4 +1,3 @@
-
 import { useCallback, useEffect, useRef, useState } from "react";
 import { procesarTransferencia, historialOrquestador } from "../api";
 import { useDeteccionGestoFacial } from "./useDeteccionGestoFacial";
@@ -208,6 +207,15 @@ export default function DashboardOrquestador() {
         latitud: ubicacion?.latitud ?? null,
         longitud: ubicacion?.longitud ?? null,
       });
+
+      // Si el backend rechazó la petición, no hay veredicto: mostrar el motivo.
+      if (!resultado.veredicto) {
+        throw new Error(
+          typeof resultado.detail === "string"
+            ? resultado.detail
+            : resultado.error || "Datos inválidos. Revisa el formulario."
+        );
+      }
 
       setUltimoResultado(resultado);
 
@@ -451,6 +459,7 @@ export default function DashboardOrquestador() {
         <table width="100%">
           <thead>
             <tr>
+              <th>Cliente</th>
               <th>Usuario</th>
               <th>Monto</th>
               <th>Cuenta destino</th>
@@ -464,6 +473,7 @@ export default function DashboardOrquestador() {
           <tbody>
             {data.map((v, i) => (
               <tr key={i}>
+                <td>{v.cliente_id ?? "-"}</td>
                 <td>{v.user_id}</td>
                 <td>${v.monto}</td>
                 <td>{v.cuenta_destino}</td>
