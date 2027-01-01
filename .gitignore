@@ -1,5 +1,5 @@
-*.env.example
-*.env
+.env.example
+.env
 ## .gitignore para proyectos .NET / Visual Studio 2022
 
 bin/
