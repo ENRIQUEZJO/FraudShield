@@ -12,14 +12,16 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 from modulo_antifraude.core.pipeline import FraudPipeline
-from shared.db import obtener_conexion, DB_DISPONIBLE
+import shared.db as db
+from shared.db import obtener_conexion
 from shared.rate_limiting import limiter, limite_dinamico
 # obtener_usuario_o_api_key: acepta CUALQUIERA de los dos — un usuario
 # logueado en la app (JWT) O una API key de una institución integrada.
 # El endpoint de evaluación de riesgo (/evaluar) es exactamente el tipo
 # de endpoint que un sistema externo de un banco afiliado necesitaría
 # llamar directamente, sin pasar por el login de un usuario humano.
-from modulo_biometria.auth import requerir_admin, obtener_usuario_o_api_key
+from modulo_biometria.auth import requerir_admin, obtener_usuario_o_api_key, obtener_usuario_actual
+
 
 router = APIRouter(tags=["antifraude"])
 
@@ -110,7 +112,7 @@ def _guardar_en_db(data: TransferenciaRequest, respuesta: dict) -> bool:
     """Intenta persistir la evaluación en SQL Server. Devuelve True si
     tuvo éxito, False si no hay conexión o falló (para usar el
     respaldo en memoria)."""
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         return False  # sin conexión a la base de datos, ni lo intentamos
     try:
         with obtener_conexion() as (conn, cursor):
@@ -142,56 +144,123 @@ def _guardar_en_db(data: TransferenciaRequest, respuesta: dict) -> bool:
         return False
 
 
+
 def validar_cliente_para_evaluacion(cliente_id: int, autenticacion: dict):
     """
-    Comprueba que el cliente exista y que quien llama tenga acceso
-    a su empresa. Si la empresa exige biometría, obliga a usar
-    el endpoint integrado del orquestador.
+    Autoriza la evaluación según la propiedad del cliente
+    y la institución a la que pertenece.
+
+    admin:
+        Puede acceder globalmente.
+
+    admin_empresa:
+        Puede acceder a los clientes de su institución.
+
+    usuario normal:
+        Solo puede acceder a sus propios clientes.
+
+    api_key:
+        Solo puede acceder a clientes de su institución.
     """
-    if not DB_DISPONIBLE:
-        raise HTTPException(status_code=503, detail="Base de datos no disponible")
+
+    if not db.DB_DISPONIBLE:
+        raise HTTPException(
+            status_code=503,
+            detail="Base de datos no disponible"
+        )
 
     with obtener_conexion() as (conn, cursor):
         cursor.execute(
             """
-            SELECT C.EmpresaId, E.RequiereBiometria
+            SELECT
+                C.EmpresaId,
+                E.RequiereBiometria,
+                C.UsuarioId
             FROM Clientes C
-            LEFT JOIN Empresas E ON E.EmpresaId = C.EmpresaId
+            LEFT JOIN Empresas E
+                ON E.EmpresaId = C.EmpresaId
             WHERE C.ClienteId = ?
             """,
-            (cliente_id,),
+            (cliente_id,)
         )
+
         fila = cursor.fetchone()
 
         if not fila:
-            raise HTTPException(status_code=404, detail="Cliente no encontrado")
+            raise HTTPException(
+                status_code=404,
+                detail="Cliente no encontrado"
+            )
 
-        empresa_id = fila[0]
-        requiere_biometria = bool(fila[1]) if fila[1] is not None else False
+        empresa_cliente = fila[0]
+        requiere_biometria = (
+            bool(fila[1]) if fila[1] is not None else False
+        )
+        propietario_cliente = fila[2]
 
+        tipo = autenticacion.get("tipo")
+
+        # La institución exige verificación biométrica.
         if requiere_biometria:
             raise HTTPException(
                 status_code=403,
-                detail="Esta empresa exige biometría. Utiliza el endpoint /api/v1/transferencia/procesar."
+                detail=(
+                    "Esta empresa exige biometría. "
+                    "Utiliza el endpoint "
+                    "/api/v1/transferencia/procesar."
+                )
             )
 
-        if autenticacion.get("tipo") == "api_key":
-            if empresa_id is None or autenticacion.get("empresa_id") != empresa_id:
-                raise HTTPException(status_code=403, detail="La API key no pertenece a esta empresa")
+        # Integración institucional mediante API Key.
+        if tipo == "api_key":
 
-        elif autenticacion.get("tipo") == "usuario":
-            if autenticacion.get("rol") != "admin" and empresa_id is not None:
-                cursor.execute(
-                    "SELECT EmpresaId FROM Usuarios WHERE Id = ?",
-                    (autenticacion.get("user_id"),),
+            if (
+                empresa_cliente is None
+                or autenticacion.get("empresa_id") != empresa_cliente
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="La API Key no está autorizada para esta institución"
                 )
-                usuario_db = cursor.fetchone()
 
-                if not usuario_db or usuario_db[0] != empresa_id:
-                    raise HTTPException(status_code=403, detail="No tienes acceso a esta empresa")
+            return True
 
-        else:
-            raise HTTPException(status_code=401, detail="Autenticación no válida")
+        # Autenticación mediante usuario.
+        if tipo != "usuario":
+            raise HTTPException(
+                status_code=401,
+                detail="Autenticación no válida"
+            )
+
+        rol = autenticacion.get("rol")
+
+        # Administrador general.
+        if rol == "admin":
+            return True
+
+        empresa_usuario = autenticacion.get("empresa_id")
+        user_id = autenticacion.get("user_id")
+
+        # Debe existir una institución asignada.
+        if empresa_usuario is None or empresa_cliente != empresa_usuario:
+            raise HTTPException(
+                status_code=403,
+                detail="No tienes acceso a clientes de otra institución"
+            )
+
+        # Administrador de empresa: cualquier cliente de su institución.
+        if rol == "admin_empresa":
+            return True
+
+        # Usuario normal: además debe ser propietario del cliente.
+        if propietario_cliente != user_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Solo puedes operar con tus propios clientes"
+            )
+
+        return True
+
 
 
 @router.post("/evaluar")
@@ -242,45 +311,130 @@ def evaluar_transferencia(request: Request, data: TransferenciaRequest, cliente=
     return respuesta
 
 
-@router.get("/historial")
-def historial(cliente_id: int | None = None, limit: int = 50, usuario=Depends(requerir_admin)):
-    """Historial de evaluaciones para alimentar el dashboard. Solo admin.
-    Lee de SQL Server si hay conexión; si no, usa el respaldo en memoria."""
-    if DB_DISPONIBLE:
-        try:
-            with obtener_conexion() as (conn, cursor):
-                # El "{where}" se arma dinámicamente: si se pidió un cliente_id
-                # específico, se agrega el filtro; si no, se traen todos.
-                query = """
-                    SELECT TOP (?) ClienteId, Monto, CuentaDestino, RiskScore,
-                           EstadoTransaccion, Motivos, FechaRegistro, Latitud, Longitud
-                    FROM Transferencias
-                    {where}
-                    ORDER BY FechaRegistro DESC
-                """.format(where="WHERE ClienteId = ?" if cliente_id is not None else "")
-                params = (limit, cliente_id) if cliente_id is not None else (limit,)
-                cursor.execute(query, params)
-                rows = cursor.fetchall()
-                return [
-                    {
-                        "cliente_id": r[0],
-                        "monto": float(r[1]),
-                        "cuenta_destino": r[2],
-                        "risk_score": r[3],
-                        "status": r[4],
-                        "motivos": json.loads(r[5]) if r[5] else [],  # el texto JSON guardado se vuelve a convertir en lista
-                        "fecha": r[6].isoformat() if r[6] else None,
-                        "latitud": float(r[7]) if r[7] is not None else None,
-                        "longitud": float(r[8]) if r[8] is not None else None,
-                        "mapa_url": _url_mapa(r[7], r[8]),
-                    }
-                    for r in rows
-                ]
-        except Exception as e:
-            print(f"[modulo_antifraude] Error leyendo historial de SQL Server: {e}")
-            # cae al respaldo en memoria abajo
 
-    # Si no hay conexión a la base de datos, o la consulta falló: se usa
-    # la lista en memoria, filtrando por cliente_id si se pidió.
-    datos = _historial_memoria if cliente_id is None else [h for h in _historial_memoria if h["cliente_id"] == cliente_id]
-    return datos[:limit]
+@router.get("/historial")
+def historial(
+    cliente_id: int | None = None,
+    limit: int = 50,
+    usuario=Depends(obtener_usuario_actual)
+):
+    """
+    Historial de evaluaciones antifraude.
+
+    admin:
+        Consulta todas las instituciones.
+
+    admin_empresa:
+        Consulta los clientes y operaciones de su institución.
+
+    usuario normal:
+        Consulta únicamente las operaciones de sus clientes.
+    """
+
+    if limit < 1 or limit > 200:
+        raise HTTPException(
+            status_code=400,
+            detail="El límite debe estar entre 1 y 200"
+        )
+
+    if not db.DB_DISPONIBLE:
+        raise HTTPException(
+            status_code=503,
+            detail="Base de datos no disponible para consultar el historial"
+        )
+
+    rol = usuario.get("rol")
+    user_id = usuario.get("user_id")
+    empresa_id = usuario.get("empresa_id")
+
+    condiciones = []
+    parametros = [limit]
+
+    if rol == "admin":
+        # Administrador general: sin filtro institucional.
+        pass
+
+    elif rol == "admin_empresa":
+
+        if empresa_id is None:
+            raise HTTPException(
+                status_code=403,
+                detail="El administrador no tiene una institución asignada"
+            )
+
+        condiciones.append("C.EmpresaId = ?")
+        parametros.append(empresa_id)
+
+    else:
+        # Usuario normal: solo operaciones de sus propios clientes.
+        if user_id is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Usuario no identificado"
+            )
+
+        condiciones.append("C.UsuarioId = ?")
+        parametros.append(user_id)
+
+    # Filtro adicional opcional por cliente.
+    if cliente_id is not None:
+        condiciones.append("T.ClienteId = ?")
+        parametros.append(cliente_id)
+
+    where = (
+        "WHERE " + " AND ".join(condiciones)
+        if condiciones else ""
+    )
+
+    try:
+        with obtener_conexion() as (conn, cursor):
+
+            query = f"""
+                SELECT TOP (?)
+                    T.ClienteId,
+                    T.Monto,
+                    T.CuentaDestino,
+                    T.RiskScore,
+                    T.EstadoTransaccion,
+                    T.Motivos,
+                    T.FechaRegistro,
+                    T.Latitud,
+                    T.Longitud
+                FROM Transferencias T
+                INNER JOIN Clientes C
+                    ON C.ClienteId = T.ClienteId
+                {where}
+                ORDER BY T.FechaRegistro DESC
+            """
+
+            cursor.execute(query, tuple(parametros))
+            rows = cursor.fetchall()
+
+            return [
+                {
+                    "cliente_id": r[0],
+                    "monto": float(r[1]),
+                    "cuenta_destino": r[2],
+                    "risk_score": r[3],
+                    "status": r[4],
+                    "motivos": json.loads(r[5]) if r[5] else [],
+                    "fecha": r[6].isoformat() if r[6] else None,
+                    "latitud": float(r[7]) if r[7] is not None else None,
+                    "longitud": float(r[8]) if r[8] is not None else None,
+                    "mapa_url": _url_mapa(r[7], r[8]),
+                }
+                for r in rows
+            ]
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        print(
+            f"[modulo_antifraude] Error leyendo historial: {e}"
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo consultar el historial antifraude"
+        )

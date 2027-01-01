@@ -5,7 +5,8 @@ from fastapi import Depends, HTTPException, status
 from fastapi import HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials, APIKeyHeader  # extrae el token/API key de los headers de la petición
 
-from shared.db import obtener_conexion, DB_DISPONIBLE
+import shared.db as db
+from shared.db import obtener_conexion
 from modulo_biometria.services.security import verificar_api_key
 
 # Clave secreta usada para "firmar" los tokens — con esto se puede
@@ -78,7 +79,7 @@ def obtener_usuario_actual(
             detail="Token sin identificador de usuario",
         )
 
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Base de datos no disponible",
@@ -138,7 +139,7 @@ def requerir_admin_o_admin_empresa(usuario=Depends(obtener_usuario_actual)):
     El rol y la empresa se consultan en SQL Server para no depender
     únicamente de los datos guardados en el token.
     """
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Base de datos no disponible"
@@ -206,7 +207,7 @@ def _validar_api_key_contra_db(api_key: str):
     if not api_key or len(api_key) > 256:
         return None
 
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         return None
 
     try:

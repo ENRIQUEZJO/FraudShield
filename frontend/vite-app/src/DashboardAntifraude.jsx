@@ -18,7 +18,7 @@ const FORM_INICIAL = {
 const DEBOUNCE_AUTO_ENVIO_MS = 900;  // cuánto esperar tras el último campo llenado, antes de auto-enviar (evita enviar a mitad de que el usuario sigue corrigiendo)
 
 export default function DashboardAntifraude() {
-  const esAdmin = localStorage.getItem("rol") === "admin";  // el historial es solo para admin
+  const puedeVerHistorial = Boolean(localStorage.getItem("access_token"));  // el historial es para admin y admin empresa
   const [data, setData] = useState([]);          // historial de evaluaciones, para la tabla de abajo
   const [form, setForm] = useState(FORM_INICIAL);
   const [enviando, setEnviando] = useState(false);
@@ -27,9 +27,17 @@ export default function DashboardAntifraude() {
   const debounceRef = useRef(null);         // ID del setTimeout pendiente, para poder cancelarlo
 
   const cargarHistorial = () => {
-    if (!esAdmin) return;
-    historialAntifraude().then(setData);
-  };
+  if (!puedeVerHistorial) return;
+
+  historialAntifraude()
+    .then((resultado) => {
+      setData(Array.isArray(resultado) ? resultado : []);
+    })
+    .catch((error) => {
+      console.error("Error cargando historial antifraude:", error);
+      setData([]);
+    });
+};
 
   useEffect(() => {
     cargarHistorial();
@@ -166,7 +174,7 @@ export default function DashboardAntifraude() {
         </button>
       </form>
 
-      {esAdmin && (
+      {puedeVerHistorial && (
         <>
         {/* Resumen rápido con contadores calculados a partir del historial */}
         <div className="resumen-fila">

@@ -26,7 +26,8 @@ from modulo_biometria.services.face_engine import (
     detectar_liveness_y_spoof,  # detecta si es una persona real o una foto/pantalla
     UMBRAL_SIMILITUD,
 )
-from shared.db import obtener_conexion, DB_DISPONIBLE
+import shared.db as db
+from shared.db import obtener_conexion
 from shared import evidencia, intentos_fallidos
 # Se reutilizan estas funciones ya definidas en modulo_biometria/router.py
 # en vez de duplicar la lógica aquí — así, si algo cambia (ej. el bug de
@@ -99,7 +100,7 @@ def _url_mapa(lat, lon):
 
 def _cliente_del_usuario(user_id: int, autenticacion: dict) -> int:
     """Devuelve el ClienteId del usuario; si aún no tiene, lo crea."""
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         raise HTTPException(status_code=503, detail="Base de datos no disponible")
 
     with obtener_conexion() as (conn, cursor):
@@ -150,7 +151,7 @@ def validar_cliente_biometrico(cliente_id: int, user_id: int, autenticacion: dic
     Verifica que el cliente esté vinculado al usuario biométrico
     correcto y que la empresa que llama tenga autorización.
     """
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         raise HTTPException(status_code=503, detail="Base de datos no disponible")
 
     with obtener_conexion() as (conn, cursor):
@@ -237,7 +238,7 @@ def _verificar_identidad(frame_b64: str, user_id: int) -> dict:
         return {"resultado": "FRAUDE", "detalle": "No se detectó rostro"}
 
     similitud = 0.0
-    if DB_DISPONIBLE:
+    if db.DB_DISPONIBLE:
         similitud, _ = mejor_similitud_contra_perfil(user_id, encoding)
 
     score = calcular_score(similitud, es_real, confianza_antispoof)
@@ -377,7 +378,7 @@ def _guardar_en_db(
 ) -> bool:
     """Guarda el resultado integrado de biometría y antifraude."""
 
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         return False
 
     try:
@@ -418,54 +419,136 @@ def _guardar_en_db(
 
 
 
+
 @router.get("/historial")
-async def historial(usuario=Depends(obtener_usuario_actual), user_id: int | None = None, limit: int = 50):
-    """Historial de veredictos combinados, para el dashboard.
-    Lee de SQL Server si hay conexión; si no, usa el respaldo en memoria."""
+async def historial(
+    usuario=Depends(obtener_usuario_actual),
+    user_id: int | None = None,
+    limit: int = 50
+):
+    """
+    Historial de transferencias integradas.
 
-    # Control de acceso: si se pide el historial de un user_id específico
-    # que no es el propio, solo un admin puede verlo. Si no se pasa
-    # user_id (se pide "todo"), también se restringe a admins — un
-    # usuario normal solo debería ver lo suyo.
-    es_admin = usuario.get("rol") == "admin"
-    if not es_admin:
-        if user_id is not None and user_id != usuario.get("user_id"):
-            raise HTTPException(status_code=403, detail="No autorizado para ver el historial de otro usuario")
-        if user_id is None:
-            user_id = usuario.get("user_id")  # un usuario normal sin filtro explícito solo ve lo suyo
+    admin:
+        Historial global.
 
-    if DB_DISPONIBLE:
-        try:
-            with obtener_conexion() as (conn, cursor):
-                # El "{where}" se arma dinámicamente: con filtro de usuario o sin él.
-                query = """
-                    SELECT TOP (?) UsuarioId, Monto, CuentaDestino, Veredicto,
-                           MotivoPrincipal, FechaRegistro, Latitud, Longitud, ClienteId
-                    FROM VerificacionesTransferencia
-                    {where}
-                    ORDER BY FechaRegistro DESC
-                """.format(where="WHERE UsuarioId = ?" if user_id is not None else "")
-                params = (limit, user_id) if user_id is not None else (limit,)
-                cursor.execute(query, params)
-                rows = cursor.fetchall()
-                return [
-                    {
-                        "user_id": r[0],
-                        "monto": float(r[1]),
-                        "cuenta_destino": r[2],
-                        "veredicto": r[3],
-                        "motivo_principal": r[4],
-                        "fecha": r[5].isoformat() if r[5] else None,
-                        "latitud": float(r[6]) if r[6] is not None else None,
-                        "longitud": float(r[7]) if r[7] is not None else None,
-                        "mapa_url": _url_mapa(r[6], r[7]),
-                        "cliente_id": r[8],
-                    }
-                    for r in rows
-                ]
-        except Exception as e:
-            print(f"[shared/orquestador] Error leyendo historial de SQL Server: {e}")
-            # cae al respaldo en memoria abajo
+    admin_empresa:
+        Historial completo de su institución.
 
-    datos = _historial_memoria if user_id is None else [h for h in _historial_memoria if h["user_id"] == user_id]
-    return datos[:limit]
+    usuario normal:
+        Historial de sus propias operaciones.
+    """
+
+    if limit < 1 or limit > 200:
+        raise HTTPException(
+            status_code=400,
+            detail="El límite debe estar entre 1 y 200"
+        )
+
+    if not db.DB_DISPONIBLE:
+        raise HTTPException(
+            status_code=503,
+            detail="Base de datos no disponible para consultar el historial"
+        )
+
+    rol = usuario.get("rol")
+    usuario_actual_id = usuario.get("user_id")
+    empresa_id = usuario.get("empresa_id")
+
+    condiciones = []
+    parametros = [limit]
+
+    if rol == "admin":
+        # Administrador global: no necesita filtro institucional.
+        pass
+
+    elif rol == "admin_empresa":
+
+        if empresa_id is None:
+            raise HTTPException(
+                status_code=403,
+                detail="El administrador no tiene una institución asignada"
+            )
+
+        condiciones.append("C.EmpresaId = ?")
+        parametros.append(empresa_id)
+
+        # Permite filtrar por un usuario de su propia institución.
+        if user_id is not None:
+            condiciones.append("V.UsuarioId = ?")
+            parametros.append(user_id)
+
+    else:
+        # Usuario normal: nunca puede consultar a otro usuario.
+        if usuario_actual_id is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Usuario no identificado"
+            )
+
+        if user_id is not None and user_id != usuario_actual_id:
+            raise HTTPException(
+                status_code=403,
+                detail="No puedes consultar el historial de otro usuario"
+            )
+
+        condiciones.append("V.UsuarioId = ?")
+        parametros.append(usuario_actual_id)
+
+    where = (
+        "WHERE " + " AND ".join(condiciones)
+        if condiciones else ""
+    )
+
+    try:
+        with obtener_conexion() as (conn, cursor):
+
+            query = f"""
+                SELECT TOP (?)
+                    V.UsuarioId,
+                    V.Monto,
+                    V.CuentaDestino,
+                    V.Veredicto,
+                    V.MotivoPrincipal,
+                    V.FechaRegistro,
+                    V.Latitud,
+                    V.Longitud,
+                    V.ClienteId
+                FROM VerificacionesTransferencia V
+                INNER JOIN Clientes C
+                    ON C.ClienteId = V.ClienteId
+                {where}
+                ORDER BY V.FechaRegistro DESC
+            """
+
+            cursor.execute(query, tuple(parametros))
+            rows = cursor.fetchall()
+
+            return [
+                {
+                    "user_id": r[0],
+                    "monto": float(r[1]),
+                    "cuenta_destino": r[2],
+                    "veredicto": r[3],
+                    "motivo_principal": r[4],
+                    "fecha": r[5].isoformat() if r[5] else None,
+                    "latitud": float(r[6]) if r[6] is not None else None,
+                    "longitud": float(r[7]) if r[7] is not None else None,
+                    "mapa_url": _url_mapa(r[6], r[7]),
+                    "cliente_id": r[8],
+                }
+                for r in rows
+            ]
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        print(
+            f"[shared/orquestador] Error leyendo historial: {e}"
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo consultar el historial de transferencias"
+        )

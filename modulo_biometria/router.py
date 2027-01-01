@@ -42,7 +42,8 @@ from modulo_biometria.models.schemas import (
     FrameData, RegistroUsuario, LoginRequest, AccionarRequest,
     EmpresaCreate, CambiarEmpresaRequest, ApiKeyCreate, ApiKeyCambiarLimite,
 )
-from shared.db import obtener_conexion, DB_DISPONIBLE
+import shared.db as db
+from shared.db import obtener_conexion
 from shared.rate_limiting import limiter, limite_dinamico
 from shared import evidencia, intentos_fallidos
 
@@ -216,7 +217,7 @@ def mejor_similitud_contra_perfil(user_id: int, encoding_en_vivo) -> tuple[float
     guardados en PerfilesFaciales para ese usuario, y devuelve la mejor
     similitud encontrada (más tolerante que comparar contra un solo
     ángulo). Devuelve (similitud, cantidad_de_perfiles_comparados)."""
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         return 0.0, 0  # sin base de datos, no hay con qué comparar
 
     with obtener_conexion() as (conn, cursor):
@@ -443,7 +444,7 @@ async def register(request: Request, user: RegistroUsuario):
 @limiter.limit("10/minute")
 async def login(request: Request, data: LoginRequest):
 
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         return {
             "status": "error",
             "message": "Servicio temporalmente no disponible"
@@ -603,7 +604,7 @@ async def verificar(request: Request, data: FrameData, usuario=Depends(obtener_u
         similitud = 0.0
         cantidad_angulos = 0
 
-        if DB_DISPONIBLE:
+        if db.DB_DISPONIBLE:
             similitud, cantidad_angulos = mejor_similitud_contra_perfil(data.user_id, encoding)
 
         score = calcular_score(similitud, es_real, confianza_antispoof)  # solo informativo
@@ -616,7 +617,7 @@ async def verificar(request: Request, data: FrameData, usuario=Depends(obtener_u
         # SQL Server está caído, no es culpa del usuario.
         if resultado == "APROBADO":
             intentos_fallidos.limpiar(data.user_id)
-        elif DB_DISPONIBLE:
+        elif db.DB_DISPONIBLE:
             intentos_fallidos.registrar_fallo(data.user_id)
             # Guarda la foto del intento rechazado para que un admin pueda ver
             # quién era (ver shared/evidencia.py: acceso solo admin, borrado
@@ -627,7 +628,7 @@ async def verificar(request: Request, data: FrameData, usuario=Depends(obtener_u
         # base de datos se cae justo aquí), igual se le devuelve el
         # resultado al usuario — no tiene sentido bloquear la respuesta
         # de la verificación solo porque no se pudo loguear el intento.
-        if DB_DISPONIBLE:
+        if db.DB_DISPONIBLE:
             try:
                 with obtener_conexion() as (conn, cursor):
                     cursor.execute(
@@ -673,7 +674,7 @@ async def historial_usuario(user_id: int, usuario=Depends(obtener_usuario_actual
     if usuario.get("user_id") != user_id and usuario.get("rol") != "admin":
         return {"error": "No autorizado para ver el historial de otro usuario"}
 
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         return {"error": "Sin conexión DB"}
 
     try:
@@ -714,7 +715,7 @@ async def admin_historial(usuario=Depends(requerir_admin)):
     pantalla "Revisar verificaciones" del panel de admin usa este
     endpoint para mostrar, entre otras cosas, los casos marcados como
     REVISION_MANUAL que necesitan que un humano decida."""
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         return {"error": "Sin conexión DB"}
     try:
         with obtener_conexion() as (conn, cursor):
@@ -750,7 +751,7 @@ async def admin_accionar(data: AccionarRequest, usuario=Depends(requerir_admin))
     """Permite al admin cambiar manualmente el resultado de una
     verificación (ej. pasar de REVISION_MANUAL a APROBADO tras
     revisarla a mano) — usado por la pantalla "Revisar verificaciones"."""
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         return {"success": False, "error": "Sin conexión DB"}
     try:
         with obtener_conexion() as (conn, cursor):
@@ -782,7 +783,7 @@ async def admin_evidencia(
     Admin general: consulta todas las evidencias.
     Admin empresa: consulta solo evidencias de su institución.
     """
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         raise HTTPException(status_code=503, detail="Sin conexión DB")
 
     limite = max(1, min(limite, 200))
@@ -851,7 +852,7 @@ async def admin_evidencia_foto(
     Devuelve una fotografía únicamente si el administrador
     tiene autorización para consultar esa evidencia.
     """
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         raise HTTPException(status_code=503, detail="Sin conexión DB")
 
     try:
@@ -908,7 +909,7 @@ async def admin_evidencia_borrar(
     Admin general: puede borrar cualquier evidencia.
     Admin empresa: solo puede borrar evidencias de su institución.
     """
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         raise HTTPException(status_code=503, detail="Sin conexión DB")
 
     try:
@@ -968,7 +969,7 @@ async def admin_listar_usuarios(
     Admin de empresa: consulta únicamente los de su empresa.
     """
 
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         raise HTTPException(
             status_code=503,
             detail="Sin conexión a la base de datos",
@@ -1052,7 +1053,7 @@ async def admin_desbloquear_usuario(user_id: int, usuario=Depends(requerir_admin
 @router.get("/admin/empresas")
 async def admin_listar_empresas(usuario=Depends(requerir_admin)):
     """Lista todas las empresas/grupos, con cuántos usuarios tiene cada una."""
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         return {"error": "Sin conexión DB"}
     try:
         with obtener_conexion() as (conn, cursor):
@@ -1082,7 +1083,7 @@ async def admin_listar_empresas(usuario=Depends(requerir_admin)):
 @router.post("/admin/empresas")
 async def admin_crear_empresa(data: EmpresaCreate, usuario=Depends(requerir_admin)):
     """Crea una empresa/grupo nueva."""
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         return {"status": "error", "message": "Sin conexión DB"}
     try:
         with obtener_conexion() as (conn, cursor):
@@ -1101,7 +1102,7 @@ async def admin_crear_empresa(data: EmpresaCreate, usuario=Depends(requerir_admi
 @router.put("/admin/usuarios/empresa")
 async def admin_asignar_empresa(data: CambiarEmpresaRequest, usuario=Depends(requerir_admin)):
     """Asigna (o quita, si empresa_id es null) la empresa de un usuario."""
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         return {"status": "error", "message": "Sin conexión DB"}
     try:
         with obtener_conexion() as (conn, cursor):
@@ -1123,7 +1124,7 @@ async def admin_asignar_empresa(data: CambiarEmpresaRequest, usuario=Depends(req
 async def admin_listar_api_keys(usuario=Depends(requerir_admin)):
     """Lista las API keys existentes — NUNCA se devuelve la key en sí
     (solo se guarda su hash), solo sus metadatos."""
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         return {"error": "Sin conexión DB"}
     try:
         with obtener_conexion() as (conn, cursor):
@@ -1159,7 +1160,7 @@ async def admin_crear_api_key(data: ApiKeyCreate, usuario=Depends(requerir_admin
     en esta respuesta — después de esto, ni siquiera el propio sistema
     puede volver a mostrarla (solo se guarda su hash). El admin debe
     copiarla y guardarla en un lugar seguro de inmediato."""
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         return {"status": "error", "message": "Sin conexión DB"}
     try:
         api_key_texto_plano = generar_api_key()
@@ -1187,7 +1188,7 @@ async def admin_crear_api_key(data: ApiKeyCreate, usuario=Depends(requerir_admin
 async def admin_revocar_api_key(api_key_id: int, usuario=Depends(requerir_admin)):
     """Desactiva una API key (no se borra, para conservar el historial
     de auditoría de qué key se usó cuándo antes de ser revocada)."""
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         return {"status": "error", "message": "Sin conexión DB"}
     try:
         with obtener_conexion() as (conn, cursor):
@@ -1204,7 +1205,7 @@ async def admin_cambiar_limite_api_key(api_key_id: int, data: ApiKeyCambiarLimit
     (ver shared/rate_limiting.py) — por ejemplo, si un banco pequeño
     crece y necesita más cuota, o si se detecta un uso anómalo y hay que
     bajarlo temporalmente."""
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         return {"status": "error", "message": "Sin conexión DB"}
     if data.limite_rps <= 0:
         return {"status": "error", "message": "El límite debe ser mayor a 0"}
@@ -1223,7 +1224,7 @@ async def admin_configurar_biometria(
     data: EmpresaConfigRequest,
     usuario=Depends(requerir_admin)
 ):
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         raise HTTPException(status_code=503, detail="Base de datos no disponible")
 
     try:
@@ -1259,7 +1260,7 @@ async def admin_vincular_cliente_biometria(
     data: ClienteVincularRequest,
     usuario=Depends(requerir_admin)
 ):
-    if not DB_DISPONIBLE:
+    if not db.DB_DISPONIBLE:
         raise HTTPException(status_code=503, detail="Base de datos no disponible")
 
     try:
